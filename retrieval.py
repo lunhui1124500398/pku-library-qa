@@ -194,6 +194,35 @@ def in_scope(r, q):
     return True
 
 
+def management_context(docs, eligible, top, shown):
+    """One hop from observed document IDs to permitted contextual passages only."""
+    if not any(r.get("role")=="context" for r in docs.values()):
+        return []
+    owners = defaultdict(set)
+    for r in docs.values():
+        if r.get("role")=="document" and not r.get("unresolved_registration"):
+            owners[str(r["doc_id"])].add(r["sha256"])
+    ids = {}
+    for h in top:
+        r = docs[h["path"]]
+        key = str(r["doc_id"])
+        if (r.get("role")=="document" and key!=r["path"] and not r.get("unresolved_registration")
+                and len(owners[key])==1 and 2<=len(key)<=64 and not key.isdecimal()):
+            ids.setdefault(key, re.compile(r"(?<![a-zA-Z0-9_])"+re.escape(key)+r"(?![a-zA-Z0-9_])"))
+        if len(ids)>=12:
+            break
+    found = []
+    for p in eligible.values():
+        r = docs[p["path"]]
+        if r.get("role")!="context" or p["pid"] in shown:
+            continue
+        joined = [key for key,pattern in ids.items() if pattern.search(p["text"])]
+        if joined:
+            found.append(dict(p, doc_id=r["doc_id"], via_ids=joined))
+    found.sort(key=lambda p: (-len(p["via_ids"]), "row" in p["loc"], p["path"],p["pid"]))
+    return found[:6]
+
+
 def search(db, q, rows, parts):
     docs = {r["path"]: r for r in rows if r.get("passages") and in_scope(r, q)}
     if q.get("registered_only"):
@@ -269,6 +298,7 @@ def search(db, q, rows, parts):
                 break
     return {"question": q, "scope": sorted(docs), "passages_examined": eligible, "index_terms": vocabulary,
             "table_context": nearby,
+            "management_context": management_context(docs, all_ids, ranked[:k], shown),
             "alias_or_title_matches": navigation, "hits_before_dedup": len(ranking), "distinct_hits": len(ranked),
             "hits": ranked[:k], "truncated": len(ranked) > k}
 

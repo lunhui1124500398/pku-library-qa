@@ -14,8 +14,9 @@ from catalog import compact, sha, denied_patterns, inventory, rel
 from retrieval import relationships, passages, make_index, search, db_open, db_signature, match_register
 from evidence import link_answers, preview_lines, review_markdown
 from brief import brief
+from reach import diagnose
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 
 def load(path):
@@ -199,7 +200,9 @@ def compile_case(root, directory, case, rules, answers):
         atomic(directory / (name + ".json"), pretty(value))
     atomic(directory / "passages.jsonl", "".join(compact(p) + "\n" for p in parts))
     atomic(directory / "review.md", review_markdown(rows, queries, rels, linked))
-    atomic(directory / "handover.md", brief(inv, rels, linked, queries))
+    reach = diagnose(rows, parts, queries, linked)
+    atomic(directory / "reach.json", pretty(reach))
+    atomic(directory / "handover.md", brief(inv, rels, linked, queries, reach))
     return inv, rels, linked, queries
 
 

@@ -10,7 +10,7 @@ def cell(value):
             .replace("*","&#42;").replace("_","&#95;").replace("\x60","&#96;"))
 
 
-def brief(inv, relations, report, searches):
+def brief(inv, relations, report, searches, reach):
     """Expose exact work performed. Do not imply a semantic decision or a successful recovery."""
     rows = inv["files"]
     lines = ["# 问答与交接记录", "", f'工单 {cell(inv["case_id"])} · {len(inv["indexed"])} 个可检索文件 · '
@@ -45,6 +45,18 @@ def brief(inv, relations, report, searches):
     if report["review"]:
         lines.extend(["", "## 需人工核实", ""])
         lines.extend("- " + cell(w) for w in report["review"])
+    total = reach["totals"]
+    if total["references"]:
+        lines.extend(["","## 已用引文从哪里找到","",
+            f'对 {total["evaluated"]} 问的 {total["references"]} 个已引证据段，'
+            f'同样的检索范围和条数下，词频排序命中 {total["tf_hits"]}，当前排序命中 {total["current_hits"]}。'
+            f'另有 {total["context_only"]} 段出现在同表补查中，{total.get("management_only",0)} 段由管理记录补查找到。'
+            f'未计入对照的问题有 {total["skipped"]} 个。',
+            "这是针对所选引文的事后核对。无法推断所有相关原文的召回率或答案正确性。逐题名次见 kb/reach.json。"])
+        for q in reach["questions"]:
+            if q.get("check_pids"):
+                lines.append("- "+cell(q["id"])+" · 以下引用未在本次主列表或补查中展示，复跑时请另查 "
+                             + "、".join(map(cell,q["check_pids"])))
     lines.extend(["","## 登记与实存", "",
                   "|登记路径|原位状态|实际取件|决定|", "|---|---|---|---|"])
     for entry in inv["register"]:

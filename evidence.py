@@ -302,4 +302,6 @@ def review_markdown(rows, searches, relations, reports):
             out.append("  > " + ("…" if start else "") + text[start:start + 260] + ("…" if len(text) > start + 260 else ""))
         for r in s.get("table_context", []):
             out.append(f'- 补看同表 {r["doc_id"]} | {r["pid"]} | {r["loc"]} | {fmt(r["text"][:220])}')
+        for r in s.get("management_context", []):
+            out.append(f'- 补看登记 {" / ".join(r["via_ids"])} | {r["path"]} | {r["pid"]} | {r["loc"]} | {fmt(r["text"][:240])}')
     return "\n".join(out) + "\n"
