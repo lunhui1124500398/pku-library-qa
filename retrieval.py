@@ -1,0 +1,306 @@
+"""Version map, persistent inverse index and deterministic multilingual ranking."""
+import math
+import re
+import sqlite3
+from collections import Counter, defaultdict
+from catalog import compact, fold, sha, matches
+
+HAN = r"[\u3400-\u9fff]+"
+STOP = set("what which in a an and on the for how was were is are to of at this where by did from with do we".split())
+
+
+def tokens(s):
+    for w in re.findall(HAN + r"|[^\W_\u3400-\u9fff]+", fold(s)):
+        if re.fullmatch(HAN, w):
+            if len(w) == 1:
+                yield w
+            for i in range(len(w) - 1):
+                yield w[i:i+2]
+        elif w not in STOP:
+            yield w
+
+
+def priority(r):
+    return (not r["canonical"], r["role"] != "document",
+            {"current": 0, "unknown": 1, "draft": 2, "historical": 3, "withdrawn": 4}.get(r["state"], 3),
+            r["path"])
+
+
+def relationships(rows, chunks):
+    audit = {"duplicates": [], "similar_text": [], "aliases": {}, "families": [], "issues": []}
+    issues = audit["issues"]
+    hashes, normalized, aliases, families = (defaultdict(list) for i in range(4))
+    docs = {r["path"]: r for r in rows if r["path"] in chunks}
+    for p, r in docs.items():
+        hashes[r["sha256"]].append(r)
+        normalized[r["text_hash"]].append(r)
+        families[r["family"]].append(r)
+        for key in [p, r["doc_id"]] + r["aliases"]:
+            if p not in aliases[fold(str(key))]:
+                aliases[fold(str(key))].append(p)
+        if (r["state"] != "unknown" or r["version"] != "unknown" or r["supersedes"]) and not r["authority"]:
+            issues.append({"path": p, "problem": "version_basis_missing"})
+        for old in r["supersedes"]:
+            old = next((v["path"] for v in docs.values() if old in v.get("resolved_paths", [])), old)
+            if old not in docs or docs.get(old, {}).get("family") != r["family"] or old == p:
+                issues.append({"path": p, "problem": "invalid_predecessor", "target": old})
+            elif docs[old]["state"] == "current":
+                issues.append({"path": p, "problem": "predecessor_still_current", "target": old})
+    for digest, group in hashes.items():
+        ordered = sorted(group, key=priority)
+        winner = ordered[0]["path"]
+        for r in group:
+            r["representative"] = winner
+        if len(group) > 1:
+            audit["duplicates"].append({"sha256": digest, "representative": winner,
+                                        "copies": [r["path"] for r in ordered[1:]]})
+            if sum(r["canonical"] for r in group) > 1:
+                issues.append({"path": winner, "problem": "multiple_representatives"})
+    for group in normalized.values():
+        if len({r["sha256"] for r in group}) > 1:
+            audit["similar_text"].append([r["path"] for r in group])
+    for k, paths in aliases.items():
+        audit["aliases"][k] = paths
+        if len({docs[p]["family"] for p in paths}) > 1 and len({docs[p]["sha256"] for p in paths}) > 1:
+            issues.append({"alias": k, "problem": "ambiguous_alias", "targets": paths})
+    for family, group in families.items():
+        current = [r for r in group if r["state"] == "current"]
+        if len({r["sha256"] for r in current}) > 1:
+            issues.append({"family": family, "problem": "multiple_current"})
+        redirects = {key: row["path"] for row in group for key in row.get("resolved_paths", [])}
+        edges = [(redirects.get(old, old), r["path"]) for r in group for old in r["supersedes"]
+                 if redirects.get(old, old) in docs and docs[redirects.get(old, old)]["family"] == family]
+        versions = {}
+        for r in group:
+            if r["version"] != "unknown":
+                h = versions.setdefault(str(r["version"]), r["sha256"])
+                if h != r["sha256"]:
+                    issues.append({"path": r["path"], "problem": "same_version_different_bytes"})
+        # Detect cycles without recursively following an arbitrarily deep graph.
+        pending = set(edges)
+        while pending:
+            successors = {v for _, v in pending}
+            reduced = {(u, v) for u, v in pending if u in successors}
+            if reduced == pending:
+                issues.append({"family": family, "problem": "cyclic_supersedes"})
+                break
+            pending = reduced
+        distinct = list({r["sha256"]: r["path"] for r in sorted(group, key=priority, reverse=True)}.values())
+        pairs = edges or [(p, distinct[-1]) for p in distinct[:-1]]
+        diffs = []
+        for a, b in pairs:
+            before, after = ([t for _, t in chunks[p]] for p in (a, b))
+            counts_a, counts_b = Counter(before), Counter(after)
+            minus, plus = counts_a - counts_b, counts_b - counts_a
+            diffs.append({"left": a, "right": b, "explicit_order": bool(edges),
+                          "removed_blocks": sum(minus.values()), "added_blocks": sum(plus.values()),
+                          "removed_examples": [s[:240] for s in list(minus)[:3]],
+                          "added_examples": [s[:240] for s in list(plus)[:3]],
+                          "sequence_changed": before != after})
+        audit["families"].append({"family": family, "members": [r["path"] for r in group],
+                                  "current": [r["path"] for r in current], "comparisons": diffs})
+    return audit
+
+
+def passages(rows, chunks):
+    for r in rows:
+        path = r["path"]
+        if path not in chunks:
+            continue
+        prefix = sha((path + "\0" + r["sha256"]).encode())[:12]
+        for n, (loc, body) in enumerate(chunks[path], 1):
+            yield {"pid": f"{prefix}.{n}", "path": path, "version": r["version"], "state": r["state"],
+                   "loc": loc, "text": body}
+
+
+def make_index(file, rows, parts):
+    db = sqlite3.connect(file)
+    try:
+        db.executescript("""
+        CREATE TABLE files(path TEXT PRIMARY KEY, receipt TEXT);
+        CREATE TABLE aliases(alias TEXT, path TEXT, PRIMARY KEY(alias,path)) WITHOUT ROWID;
+        CREATE TABLE passages(pid TEXT PRIMARY KEY, path TEXT, loc TEXT, text TEXT, length INTEGER);
+        CREATE TABLE postings(term TEXT, pid TEXT, tf INTEGER, PRIMARY KEY(term,pid)) WITHOUT ROWID;
+        CREATE INDEX by_path ON passages(path);
+        """)
+        for r in rows:
+            db.execute("INSERT INTO files VALUES (?,?)", (r["path"], compact(r)))
+            if r.get("passages"):
+                for a in [r["path"], r["doc_id"]] + r["aliases"]:
+                    db.execute("INSERT OR IGNORE INTO aliases VALUES (?,?)", (fold(str(a)), r["path"]))
+        for part in parts:
+            count = Counter(tokens(part["text"]))
+            db.execute("INSERT INTO passages VALUES (?,?,?,?,?)",
+                       (part["pid"], part["path"], compact(part["loc"]), part["text"], sum(count.values())))
+            db.executemany("INSERT INTO postings VALUES (?,?,?)",
+                           ((term, part["pid"], tf) for term, tf in count.items()))
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    finally:
+        db.close()
+
+
+def db_open(path):
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def db_signature(path):
+    import hashlib
+    db = db_open(path)
+    try:
+        h = hashlib.sha256()
+        counts = {}
+        for table in ("files", "aliases", "passages", "postings"):
+            n = 0
+            h.update(table.encode())
+            for row in db.execute(f"SELECT * FROM {table} ORDER BY 1,2"):
+                h.update(compact(row).encode())
+                n += 1
+            counts[table] = n
+        return {"tables": counts, "logical_sha256": h.hexdigest()}
+    finally:
+        db.close()
+
+
+def in_scope(r, q):
+    if r.get("role") not in q.get("roles", ["document"]):
+        return False
+    paths = [r["path"], *r.get("resolved_paths", [])]
+    if q.get("paths") and not any(matches(p, q["paths"]) for p in paths):
+        return False
+    if any(matches(p, q.get("exclude", [])) for p in paths):
+        return False
+    for field, value in q.get("where", {}).items():
+        if r.get(field, r["metadata"].get(field)) not in (value if isinstance(value, list) else [value]):
+            return False
+    return True
+
+
+def search(db, q, rows, parts):
+    docs = {r["path"]: r for r in rows if r.get("passages") and in_scope(r, q)}
+    all_ids = {x["pid"]: x for x in parts if x["path"] in docs}
+    queries = [q["text"]] + q.get("terms", [])
+    vocabulary = sorted(set(tokens(" ".join(queries))))
+    eligible = len(all_ids)
+    k = q.get("k", 8)
+    length = {pid: n for pid, n in db.execute("SELECT pid,length FROM passages") if pid in all_ids}
+    avg = sum(length.values()) / max(1, eligible) or 1
+    evidence, hits = Counter(), defaultdict(list)
+    for term in vocabulary:
+        posting = [(pid, n) for pid, n in db.execute("SELECT pid,tf FROM postings WHERE term=?", (term,)) if pid in all_ids]
+        idf = math.log(1 + (eligible - len(posting) + 0.5) / (len(posting) + 0.5))
+        for pid, tf in posting:
+            evidence[pid] += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length[pid] / avg))
+            hits[pid].append(term)
+    # Aliases are navigational matches and confer no content evidence.
+    navigation = {}
+    for path, r in docs.items():
+        names = [str(x) for x in [r["doc_id"], path, *r["aliases"], r["metadata"].get("title", ""), r["hints"].get("title", "")] if x]
+        for phrase in queries:
+            if any(fold(phrase) == fold(n) or (len(n) >= 3 and fold(n) in fold(phrase)) for n in names):
+                navigation[path] = phrase
+    phrases = [fold(s) for s in queries if s.strip()]
+    ranking = []
+    for pid, p in all_ids.items():
+        text = fold(p["text"])
+        exact = [phrase for phrase in phrases if phrase in text]
+        if not exact and pid not in evidence:
+            continue
+        r = docs[p["path"]]
+        score = (evidence[pid] + 4 * len(exact) + (2 if p["path"] in navigation else 0))
+        if q.get("prefer_current", True):
+            score *= {"current": 1.2, "draft": .9, "historical": .8, "withdrawn": .6}.get(r["state"], 1)
+        ranking.append((round(score, 6), r, p, hits[pid], exact))
+    ranking.sort(key=lambda tup: (q.get("prefer_current", True) and tup[1]["state"] in {"historical", "withdrawn"},
+                                  -tup[0], priority(tup[1]), tup[2]["pid"]))
+    selected, extra, seen, used = [], [], set(), set()
+    for score, r, p, words, exact in ranking:
+        key = (r["sha256"], p["pid"].split(".")[1])
+        if key in seen and not q.get("keep_copies"):
+            continue
+        seen.add(key)
+        item = dict(p, doc_id=r["doc_id"], score=score, terms=words, phrases=exact)
+        if r["sha256"] in used and q.get("diverse", True):
+            extra.append(item)
+        else:
+            selected.append(item)
+        used.add(r["sha256"])
+    ranked = selected + extra
+    return {"question": q, "scope": sorted(docs), "passages_examined": eligible, "index_terms": vocabulary,
+            "alias_or_title_matches": navigation, "hits_before_dedup": len(ranking), "distinct_hits": len(ranked),
+            "hits": ranked[:k], "truncated": len(ranked) > k}
+
+
+def match_register(rows, rules):
+    """Resolve offline registry paths without inferring identity from a name or a substring."""
+    by_path = {r["path"]: r for r in rows}
+    config = rules.get("files", {})
+    ledger, actions, unresolved = [], [], []
+    registered, available = defaultdict(list), defaultdict(list)
+    for path, f in config.items():
+        if f.get("sha256"):
+            registered[f["sha256"].lower()].append(path)
+    for r in rows:
+        if r.get("read") and r["status"] in ("ok", "unsupported", "no_text") and r.get("role") == "document":
+            available[r["sha256"]].append(r)
+    for digest, paths in registered.items():
+        identifiers = {(key, str(config[p][key])) for p in paths for key in ("id", "family", "state", "version") if key in config[p]}
+        ambiguous = any(sum(k == key for k, _ in identifiers) > 1 for key in ("id", "family", "state", "version"))
+        for p in paths:
+            f, expected = config[p], by_path[p]
+            expected["registered"] = {k: f[k] for k in ("id", "sha256", "family", "version", "state", "aliases", "basis", "metadata") if k in f}
+            candidates = sorted(available[digest], key=lambda r: (r["path"] != p, not r["passages"] if "passages" in r else True, priority(r)))
+            event = dict(registered_path=p, sha256=digest, path_status=expected["status"],
+                         candidates=[r["path"] for r in candidates], selected=None)
+            ledger.append(event)
+            def stop(reason):
+                event["decision"] = reason
+                unresolved.append({"path": p, "problem": reason})
+                for candidate in candidates:
+                    candidate["unresolved_registration"] = reason
+            if f.get("role", "document") != "document" or expected["status"] in ("denied", "link"):
+                event["decision"] = "policy_excluded"
+                continue
+            if expected["status"] not in ("missing", "expected_hash_mismatch", "ok", "unsupported", "no_text"):
+                stop("check_original_before_recovery")
+                continue
+            if ambiguous:
+                stop("conflicting_registrations")
+                continue
+            conflicts = []
+            for row in candidates:
+                current = config.get(row["path"], {})
+                if any(f[k] != current[k] for k in ("id", "family", "state", "version") if k in f and k in current):
+                    conflicts.append(row["path"])
+            if conflicts:
+                event["incompatible"] = conflicts
+            preferred = f.get("preferred_source")
+            if conflicts and not preferred:
+                stop("conflicting_candidate_metadata")
+                continue
+            valid = [r for r in candidates if r["path"] not in conflicts]
+            choices = [r for r in valid if not preferred or r["path"] == preferred]
+            if not choices:
+                stop("no_eligible_hash_match")
+                continue
+            selected = choices[0]
+            event.update(selected=selected["path"], decision="original" if selected["path"] == p else "verified_copy")
+            expected["matched_path"] = selected["path"]
+            for row in valid:
+                for key in ("id", "family", "state", "version", "basis"):
+                    if key in f:
+                        row[{"id": "doc_id", "basis": "authority"}.get(key, key)] = f[key]
+                if "family" not in f and "family" not in config.get(row["path"], {}):
+                    row["family"] = f.get("id", p)
+                row["metadata"] = {**f.get("metadata", {}), **row["metadata"]}
+                row["aliases"] = list(dict.fromkeys(row["aliases"] + f.get("aliases", []) + [p]))
+                row.setdefault("registry_paths", []).append(p)
+                if row is selected:
+                    row.setdefault("resolved_paths", []).append(p)
+                    row["supersedes"] = list(dict.fromkeys(row["supersedes"] + f.get("supersedes", [])))
+                    if not any(c.get("canonical") for c in valid) or preferred:
+                        row["canonical"] = True
+            if f.get("restore_to"):
+                actions.append({"from": selected["path"], "to": f["restore_to"], "sha256": digest,
+                                "registered_path": p})
+    return ledger, actions, unresolved
