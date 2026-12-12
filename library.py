@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import sys
+from copy import deepcopy
 from pathlib import Path
 sys.dont_write_bytecode = True
 from catalog import compact, decode, denied_patterns, full_text, rel, restricted, sha
@@ -49,6 +50,69 @@ class Mapped(list):
     """An ordinary list plus replayable field selectors (no evaluation of code on replay)."""
 
 
+class Keyed(dict):
+    """ID-keyed view with the same replay metadata as a mapped list."""
+
+
+def reply_view(datasets, *, statuses=None, citations=None, key=None, status="status",
+               answer="answer", evidence="evidence", sep=""):
+    names = [status, answer, evidence] + ([] if key is None else [key])
+    if not isinstance(sep, str) or not all(isinstance(n, str) and n.strip() for n in names) or len(set(names)) != len(names):
+        raise ValueError("reply field names must be distinct and nonempty, sep must be a string")
+    if citations is not None:
+        if not isinstance(citations, dict) or not citations or not all(
+                isinstance(v, str) and v.strip() for v in (*citations.keys(), *citations.values())):
+            raise ValueError("citations must map output names to source fields")
+        if not ({"doc_id", "path", "pid", "sha256"} & set(citations.values())
+                or any(v.startswith("@relative:") for v in citations.values())):
+            raise ValueError("citations must identify their source by doc_id, path, pid or sha256")
+    items = [a for a in datasets["answers"] if not a.get("lookup_only")]
+    ids = [a["id"] for a in items]
+    needed = {q["question"]["id"] for q in datasets["queries"] if q["question"].get("purpose") != "lookup"}
+    if not ids or len(ids) != len(set(ids)) or not needed <= set(ids):
+        raise ValueError("missing or duplicate question IDs")
+    if statuses is not None and (not isinstance(statuses, dict) or set(statuses) != set(ids)):
+        raise ValueError("statuses must cover exactly the answered question IDs")
+    result = Keyed() if key is None else Mapped()
+    for item in items:
+        qid, claims = item["id"], item["claims"]
+        if not claims or not all(c["text"].strip() for c in claims):
+            raise ValueError(f"{qid}: empty reply")
+        states = {c["status"] for c in claims}
+        label = statuses[qid] if statuses is not None else next(iter(states)) if len(states) == 1 else None
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(f"{qid}: supply an explicit status for this reply")
+        if label == "supported" and states <= {"missing", "restricted", "failed"}:
+            raise ValueError(f"{qid}: an evidence gap cannot be marked supported")
+        refs = {}
+        for c in claims:
+            if c["status"] not in {"missing", "restricted", "failed"} and not any(s["use"] == "support" for s in c["sources"]):
+                raise ValueError(f"{qid}: missing support for a positive claim")
+            for source in c["sources"]:
+                try:
+                    projected = {k: project(source, v) for k, v in citations.items()} if citations else source
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise ValueError(f"{qid}: citation field unavailable: {exc}") from exc
+                refs.setdefault(compact(projected), projected)
+        row = {status: label, answer: sep.join(c["text"] for c in claims), evidence: deepcopy(list(refs.values()))}
+        if key is None:
+            result[qid] = row
+        else:
+            result.append({key: qid, **row})
+    result.spec = dict(table="replies", columns=dict(statuses=deepcopy(statuses), citations=deepcopy(citations),
+                       key=key, status=status, answer=answer, evidence=evidence, sep=sep))
+    return result
+
+
+def project(row, key):
+    if isinstance(key, str) and key.startswith("@relative:"):
+        base = rel(key.split(":", 1)[1]).strip("/")
+        if not base or not row["path"].startswith(base + "/"):
+            raise ValueError("actual source outside requested directory: " + row["path"])
+        return row["path"][len(base)+1:]
+    return field(row, key)
+
+
 def select(root, datasets, table, columns):
     records = datasets[table]
     def value(r, key):
@@ -56,12 +120,7 @@ def select(root, datasets, table, columns):
             if table != "docs":
                 raise ValueError("full text is restricted to verified docs")
             return full_text(root, r, key)
-        if isinstance(key, str) and key.startswith("@relative:"):
-            base = rel(key.split(":",1)[1]).strip("/")
-            if not base or not r["path"].startswith(base + "/"):
-                raise ValueError("actual source outside requested directory: " + r["path"])
-            return r["path"][len(base)+1:]
-        return field(r, key)
+        return project(r, key)
     mapped = Mapped([{k: value(r, v) for k, v in columns.items()} if columns else r for r in records])
     mapped.spec = dict(table=table, columns=columns)
     return mapped
@@ -91,7 +150,7 @@ def serialize(rows, suffix):
 
 
 def bindings(value, path=()):
-    if isinstance(value, Mapped):
+    if isinstance(value, (Mapped, Keyed)):
         yield dict(path=list(path), **value.spec)
     elif isinstance(value, list):
         for i, child in enumerate(value):
@@ -107,7 +166,10 @@ def verify(root, out, inv, relations, evidence, queries, recovered, result, plan
     issues = []
     for spec in plan["files"] + plan["fields"]:
         try:
-            rows = select(root, datasets, spec["table"], spec["columns"])
+            if spec["table"] == "replies":
+                rows = reply_view(datasets, **spec["columns"])
+            else:
+                rows = select(root, datasets, spec["table"], spec["columns"])
             if "file" in spec:
                 dst = under(out, spec["file"])
                 data = dst.read_bytes()
@@ -203,6 +265,16 @@ class Library:
             raise ValueError("use field names in export selectors or transform rows in Python")
         return select(self.root, self.tables, table, columns)
 
+    def replies(self, *, statuses=None, citations=None, key=None, status="status", answer="answer",
+                evidence="evidence", sep=""):
+        """Merge claims per question. key=None creates an ID map, key='qid' creates an array."""
+        if self.tables is None or self.snapshot != compact([self.rules, self.draft]):
+            raise ValueError("call build after defining all questions and claims")
+        if load(self.kb / "evidence.json")["errors"]:
+            raise ValueError("resolve all kb/evidence.json errors before mapping replies")
+        return reply_view(self.tables, statuses=statuses, citations=citations, key=key, status=status,
+                          answer=answer, evidence=evidence, sep=sep)
+
     def export(self, name, table, **columns):
         dst = under(self.out, name)
         if dst.relative_to(self.out).parts[0].casefold() in ("kb", "recovered", "result.json"):
@@ -221,6 +293,13 @@ class Library:
         result = {"case_id": self.case["case_id"], **fields}
         raw = pretty(result).encode("utf8")
         plan = dict(files=self.exports, fields=list(bindings(result)), result_sha256=sha(raw))
+        for spec in plan["fields"]:
+            if spec["table"] == "replies":
+                actual = result
+                for k in spec["path"]:
+                    actual = actual[k]
+                if compact(actual) != compact(reply_view(self.tables, **spec["columns"])):
+                    raise ValueError("replies changed after evidence mapping")
         atomic(self.out / "result.json", raw)
         atomic(self.kb / "delivery.json", pretty(plan))
         receipt = load(self.kb / "receipt.json")

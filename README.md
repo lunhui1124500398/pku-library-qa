@@ -1,6 +1,6 @@
 # 可复建的科研资料库与逐论断问答
 
-版本 1.1。用途是接手一个混有旧版、备份、权限例外和残缺登记的资料目录，查清哪些文件可引用、如何定位原话、哪些问题需要补材料。适合小至中型、可逐项复核的项目档案。Agent 负责科学判断与合同转换。代码只在本地读文件、建库、复制获准副本、核实证据。
+版本 1.2。用途是接手一个混有旧版、备份、权限例外和残缺登记的资料目录，查清哪些文件可引用、如何定位原话、哪些问题需要补材料。适合小至中型、可逐项复核的项目档案。Agent 负责科学判断与合同转换。代码只在本地读文件、建库、复制获准副本、核实证据。
 
 ## 快速试用
 
@@ -98,6 +98,18 @@ register 的 prefix 可指定表中相对路径的基准目录。传 prefix="doc
 
 表格行可能只命中表头。对进入前 k 的每张表，table_context 在原排序之外再列首行和未展示的高分匹配行，每表最多 3 个补充段，每问至多 12 个段。首行可能是注释，须逐条复核。正文命中列表及其截断标记保持原样，查询覆盖仍按 hits 核对。
 
+### 错放的文件与逐题交付
+
+运行 python check_switch.py 比较两份文件各归原位和新旧文件相互放反两种情况。摘要不符时，只有内容唯一对应到另一项获准的登记才会按该登记重新提取。当前路径的异常保留在 register 的 path_status，found_instead 记录其实际对应的登记项。两份文件都必须可读。没有唯一登记或权限不足时不按此方法回填。引用选文档 ID 与物理行、pid，或路径加 doc_id 或 sha256。只有路径时可能有两种解释，系统会拒绝。
+
+要给其他程序交付答复，可把上方示例的 finish 两行替换成下列代码。它会按题合并论断，保留各题来源首次出现的次序，去掉投影后完全相同的引文。完整的逐论断对应关系仍在 kb/evidence.json。
+
+    replies = p.replies(statuses={"r":"supported","d":"unknown"},
+                        citations={"source":"path","line":"line","excerpt":"quote"})
+    p.finish(status="partial", answers=replies, sources=refs, index=index)
+
+默认返回以问题 ID 为键的对象，每个值含 status、answer、evidence。需要数组时另传 key="qid"，可用 answer="text"、status="state"、evidence="refs" 改字段名，sep="\n" 分隔论断。若来源包括 PDF 等非纯文本，优先用 loc 或省略 citations 保留完整来源。statuses 应覆盖所有实际答复的问题。不指定时要求每题内部状态一致。若合同需要限制和后续行动，请在论断文字中写明或保留完整 claims。把 replies 返回的对象原样传入 finish，转成普通列表、字典或自写格式会失去映射复验。复验核对原文与输出映射，科学含义和自选状态仍需执行者核准。
+
 ## 产物和回查
 
 除 result.json 和 recovered/ 外，下表均相对 output/kb。无需生成 Office 文档。
@@ -109,6 +121,7 @@ register 的 prefix 可指定表中相对路径的基准目录。传 prefix="doc
 | index.sqlite | files 存完整目录行，documents 按摘要保存登记代表及实际路径，aliases 存规范化别名与物理路径，passages 存正文段及位置，postings 为词到段落的倒排表。可单独交接。 |
 | passages.jsonl、hits.json、review.md | 原文段、问题及检索范围、命中项与精简预览。预览会截断，不能用来代替精确原文。--show 后可列多个 pid。 |
 | evidence.json | answers 按问题和论断返回证据。每条 sources 含物理路径、登记路径、ID、版本、状态、定位、原话、片段内字符范围和原件摘要。errors 记录拒绝原因，review 记录人工核查项。 |
+| handover.md | brief.py 将逐句依据、反证、缺口、检索边界、登记与实存对照表汇成一页。核验时重新生成并逐字比较。恢复是否完成另查 recovery.json。 |
 | rules.json、draft.json | 保存本次计划与原始草稿供复跑，正式提交结果只取核准后的内容。 |
 | recovery.json、receipt.json、changes.jsonl | 真实复制及读回摘要、本轮索引表行数和逻辑摘要、产物哈希及逐轮变动。相同副本重跑记为 reused。 |
 | check.json | 重建另一份索引，比对逻辑内容、原件提取、命中、回链、复制结果、标准答案以及声明的交付映射。其他自定义格式需独立对账。 |

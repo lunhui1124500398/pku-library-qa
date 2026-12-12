@@ -292,8 +292,10 @@ def match_register(rows, rules):
             f, expected = config[p], by_path[p]
             expected["registered"] = {k: f[k] for k in ("id", "sha256", "family", "version", "state", "aliases", "basis", "metadata") if k in f}
             candidates = sorted(available[digest], key=lambda r: (r["path"] != p, not r["passages"] if "passages" in r else True, priority(r)))
-            event = dict(registered_path=p, sha256=digest, path_status=expected["status"],
+            event = dict(registered_path=p, sha256=digest, path_status=expected.get("path_status", expected["status"]),
                          candidates=[r["path"] for r in candidates], selected=None)
+            if expected.get("displaced_for"):
+                event.update(found_instead=expected["displaced_for"], actual_sha256=expected["sha256"])
             ledger.append(event)
             def stop(reason):
                 event["decision"] = reason
@@ -311,7 +313,7 @@ def match_register(rows, rules):
                 continue
             conflicts = []
             for row in candidates:
-                current = config.get(row["path"], {})
+                current = config.get(row.get("displaced_for", row["path"]), {})
                 if any(f[k] != current[k] for k in ("id", "family", "state", "version") if k in f and k in current):
                     conflicts.append(row["path"])
             if conflicts:
@@ -332,7 +334,7 @@ def match_register(rows, rules):
                 for key in ("id", "family", "state", "version", "basis"):
                     if key in f:
                         row[{"id": "doc_id", "basis": "authority"}.get(key, key)] = f[key]
-                if "family" not in f and "family" not in config.get(row["path"], {}):
+                if "family" not in f and "family" not in config.get(row.get("displaced_for", row["path"]), {}):
                     row["family"] = f.get("id", p)
                 row["metadata"] = {**f.get("metadata", {}), **row["metadata"]}
                 check = row.get("doi_check")

@@ -13,8 +13,9 @@ sys.dont_write_bytecode = True
 from catalog import compact, sha, denied_patterns, inventory, rel
 from retrieval import relationships, passages, make_index, search, db_open, db_signature, match_register
 from evidence import link_answers, preview_lines, review_markdown
+from brief import brief
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 
 def load(path):
@@ -198,6 +199,7 @@ def compile_case(root, directory, case, rules, answers):
         atomic(directory / (name + ".json"), pretty(value))
     atomic(directory / "passages.jsonl", "".join(compact(p) + "\n" for p in parts))
     atomic(directory / "review.md", review_markdown(rows, queries, rels, linked))
+    atomic(directory / "handover.md", brief(inv, rels, linked, queries))
     return inv, rels, linked, queries
 
 

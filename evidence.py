@@ -44,9 +44,24 @@ def number_review(claim, refs):
     return [literal for value,literal in written.items() if value not in source]
 
 
+def source_for_path(ref, docs):
+    path = ref["path"]
+    row = docs[path]
+    if row.get("displaced_for"):
+        choices = [row]
+        if row.get("matched_path") and row["matched_path"] != path:
+            choices.append(docs[row["matched_path"]])
+        identifiers = [key for key in ("doc_id", "sha256") if key in ref]
+        selected = [r for r in choices if all(str(r.get(k)) == str(ref[k]) for k in identifiers)]
+        if not identifiers or len(selected) != 1:
+            raise ValueError("path contains a different registered document; specify a unique doc_id, sha256 or use pid")
+        return selected[0]["path"]
+    return row.get("matched_path", path)
+
+
 def line_source(root, ref, docs, by_id):
     if "path" in ref:
-        path = docs.get(ref["path"], {}).get("matched_path", ref["path"])
+        path = source_for_path(ref, docs)
         r = docs[path]
     elif "doc_id" in ref:
         candidates = [r for r in unique_docs(docs.values()) if r["doc_id"] == ref["doc_id"]]
@@ -129,7 +144,7 @@ def resolve(reference, by_id, docs, root):
             raise ValueError(f"missing or stale pid {pid}")
         p = by_id[pid]
     elif "path" in reference and quote:
-        source = docs.get(reference["path"], {}).get("matched_path", reference["path"])
+        source = source_for_path(reference, docs)
         found = [p for p in by_id.values() if p["path"] == source and quote in p["text"]]
         if len(found) != 1:
             raise ValueError("path+quote must identify exactly one passage, found %d" % len(found))

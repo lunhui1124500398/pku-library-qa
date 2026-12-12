@@ -274,10 +274,14 @@ def inventory(root, rules, deny, scan=False):
             format_hints.setdefault(h, set()).add(Path(p).suffix[1:].lower())
             if restricted(p, deny):
                 forbidden_hashes.add(h)
-    def visit(path):
+    def visit(path, *, owner=None, slot=None):
         relpath = path.relative_to(root).as_posix()
         r = {"path": relpath, "kind": "unknown", "status": "error", "read": False}
-        rows.append(r)
+        if slot is None:
+            rows.append(r)
+        else:
+            rows[slot] = r
+            r.update(displaced_for=owner, path_status="expected_hash_mismatch")
         try:
             if matches(relpath, deny):
                 r["status"] = "denied"
@@ -300,12 +304,12 @@ def inventory(root, rules, deny, scan=False):
                 r["status"] = "unsupported"
                 return
             r.update(kind="file", bytes=st.st_size, format=path.suffix[1:].lower())
-            opts = custom.get(relpath, {})
+            opts = custom.get(owner or relpath, {})
             default_role = "control" if relpath in ("task.md", "case.json") else "document"
-            r.update(role=opts.get("role", default_role), doc_id=opts.get("id", relpath),
+            r.update(role=opts.get("role", default_role), doc_id=opts.get("id", owner or relpath),
                      version=opts.get("version", "unknown"), state=opts.get("state", "unknown"),
                      aliases=opts.get("aliases", []), metadata=opts.get("metadata", {}),
-                     family=opts.get("family", relpath), authority=opts.get("basis"),
+                     family=opts.get("family", owner or relpath), authority=opts.get("basis"),
                      supersedes=opts.get("supersedes", []), canonical=opts.get("canonical", False))
             if not (st.st_mode & 0o444) or not os.access(path, os.R_OK):
                 r["status"] = "denied"
@@ -324,7 +328,7 @@ def inventory(root, rules, deny, scan=False):
             formats = TEXT | {"pdf", "docx", "xlsx", "pptx"}
             ext = r["format"]
             fallback = format_hints.get(r["sha256"], set()) & formats
-            if ext not in formats and len(fallback) == 1:
+            if (owner or ext not in formats) and len(fallback) == 1:
                 ext = next(iter(fallback))
                 r["parsed_as"] = ext
             if opts.get("sha256") and opts["sha256"].lower() != r["sha256"]:
@@ -369,6 +373,25 @@ def inventory(root, rules, deny, scan=False):
         ancestors = [row for row in rows if path.startswith(row["path"] + "/") and row["status"] in ("link", "denied", "error")]
         blocked = restricted(path, deny) or ancestors
         rows.append({"path": path, "status": "denied" if blocked else "missing", "kind": "unknown", "read": False})
+    # A misplaced registered file can be the only copy of another document.
+    # Wait for the complete permission scan. Re-read against the other record's
+    # digest, parser and metadata only when the digest has one eligible owner.
+    owners = {}
+    status = {r["path"]:r["status"] for r in rows}
+    for name, meta in custom.items():
+        if meta.get("sha256"):
+            owners.setdefault(meta["sha256"].lower(), []).append(name)
+    for i, r in enumerate(rows):
+        if r["status"] != "expected_hash_mismatch" or r["role"] != "document":
+            continue
+        candidates = owners.get(r["sha256"], [])
+        if len(candidates) != 1:
+            continue
+        owner = candidates[0]
+        if (owner in ("case.json","task.md") or custom[owner].get("role","document") != "document"
+                or status[owner] not in ("ok","expected_hash_mismatch","missing","unsupported","no_text")):
+            continue
+        visit(root / r["path"], owner=owner, slot=i)
     for r in rows:
         if custom.get(r["path"], {}).get("registry_entry"):
             r["registry_entry"] = True
