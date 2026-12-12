@@ -1,18 +1,125 @@
 """Link each atomic claim to verbatim evidence or to a scoped, explicit gap."""
 from collections import Counter
-from retrieval import in_scope
+from decimal import Decimal, InvalidOperation, localcontext
+import re
+from retrieval import in_scope, unique_docs
+from catalog import full_text
 
 POSITIVE = {"supported", "historical", "qualified", "conflict"}
 NEGATIVE = {"missing", "restricted", "failed"}
 
 
-def resolve(reference, by_id, docs):
+def amounts(s):
+    """Digits only. Interpretation, units and direction need a separate review."""
+    found = {}
+    for m in re.finditer(r"(?<![a-zA-Z0-9_.])[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?", s.replace("−", "-")):
+        token = m[0]
+        if len(token) <= 45:
+            try:
+                found[Decimal(token)] = token
+            except InvalidOperation:
+                pass
+    return found
+
+
+def number_review(claim, refs):
+    """Flag novel numbers. Check an optional exact arithmetic step without evaluating code."""
+    written = amounts(claim["text"])
+    source = {v for ref in refs if ref["use"] in ("support","against") for v in amounts(ref["quote"])}
+    operation = claim.get("calculation")
+    if operation is not None:
+        if not isinstance(operation,list) or len(operation)!=4:
+            raise ValueError("calculation must be [left, operator, right, result]")
+        left, op, right, result = map(str, operation)
+        if not all(re.fullmatch(r"[-+]?\d{1,12}(?:\.\d{1,10})?", t) for t in [left,right,result]):
+            raise ValueError("use simple decimal numbers in calculation")
+        a,b,c = map(Decimal,[left,right,result])
+        if not {a,b} <= source or c not in written:
+            raise ValueError("calculation operands must occur in quotes and result in claim")
+        with localcontext() as context:
+            context.prec = 48
+            if not {"+":a+b==c, "-":a-b==c, "*":a*b==c, "/":bool(b) and a==c*b}.get(op, False):
+                raise ValueError("arithmetic mismatch; check direction and magnitude")
+        source.add(c)
+    return [literal for value,literal in written.items() if value not in source]
+
+
+def line_source(root, ref, docs, by_id):
+    if "path" in ref:
+        path = docs.get(ref["path"], {}).get("matched_path", ref["path"])
+        r = docs[path]
+    elif "doc_id" in ref:
+        candidates = [r for r in unique_docs(docs.values()) if r["doc_id"] == ref["doc_id"]]
+        if len(candidates) != 1:
+            raise ValueError("line reference needs one registered ID, use actual path when ambiguous")
+        r = candidates[0]
+    else:
+        raise ValueError("line reference requires doc_id or path")
+    for k in ("sha256", "version", "state", "doc_id"):
+        if k in ref and ref[k] != r.get(k):
+            raise ValueError("line reference mismatch: " + k)
+    source = full_text(root, r)
+    starts = [0] + [m.end() for m in re.finditer(r"\r\n|\n|\r", source)]
+    a, b = ref["line"], ref.get("end_line", ref["line"])
+    if not isinstance(a, int) or not isinstance(b, int) or not 1 <= a <= b <= len(starts):
+        raise ValueError("invalid line range")
+    span = source[starts[a-1]:starts[b] if b < len(starts) else len(source)]
+    span = re.sub(r"(?:\r\n|\r|\n)\Z", "", span)
+    quote = ref.get("quote", span)
+    if not isinstance(quote, str) or not quote.strip() or quote not in span or span.find(quote, span.index(quote) + 1) >= 0:
+        raise ValueError("quote must be verbatim and unique in specified physical line(s)")
+    offset = span.index(quote)
+    start = starts[a-1] + offset
+    line = a + len(re.findall(r"\r\n|\n|\r", span[:offset]))
+    end_line = line + len(re.findall(r"\r\n|\n|\r", quote))
+    nearby = [p["pid"] for p in by_id.values() if p["path"] == r["path"] and "lines" in p["loc"]
+              and p["loc"]["lines"][0] <= end_line and p["loc"]["lines"][1] >= line]
+    if not nearby:
+        raise ValueError("no indexed text at cited lines")
+    use = ref.get("use", "support")
+    if use not in ("support", "against", "background", "policy"):
+        raise ValueError("unknown use")
+    return dict(pid=nearby[0], overlapping_pids=nearby, path=r["path"], doc_id=r["doc_id"], version=r["version"],
+                state=r["state"], sha256=r["sha256"], registered_paths=r.get("registry_paths", []), use=use,
+                loc={"lines": [line, end_line]}, line=line, end_line=end_line, source_span=[start, start + len(quote)],
+                parser=r["parser"], quote=quote)
+
+
+def preview_lines(root, searches, rows):
+    """Expose physical line candidates in review so the agent can inspect repeated matches."""
+    docs = {r["path"]: r for r in rows}
+    cache = {}
+    for s in searches:
+        for h in s["hits"]:
+            path = h["path"]
+            r = docs[path]
+            if "lines" not in h["loc"] or r.get("parser") not in ("plain", "delimited"):
+                continue
+            if path not in cache:
+                cache[path] = re.split(r"\r\n|\r|\n", full_text(root, r))
+            lines = cache[path]
+            a, b = h["loc"]["lines"]
+            matches = []
+            for i in range(a, min(b, len(lines)) + 1):
+                text = lines[i-1].casefold()
+                score = sum(1 for term in h["terms"] if term in text) + sum(4 for term in h["phrases"] if term in text)
+                if score:
+                    matches.append((-score, i))
+            h["matching_lines"] = [i for _, i in sorted(matches)]
+            if matches:
+                h["line"] = min(matches)[1]
+                h["line_text"] = lines[h["line"]-1]
+
+
+def resolve(reference, by_id, docs, root):
     if isinstance(reference, list) and len(reference) == 2:
         reference = {"pid": reference[0], "quote": reference[1]}
     if isinstance(reference, str):
         reference = {"pid": reference}
     if not isinstance(reference, dict):
         raise ValueError("use pid, [pid, quote] or {path,quote}")
+    if "line" in reference:
+        return line_source(root, reference, docs, by_id)
     quote = reference.get("quote")
     if quote is not None and (not isinstance(quote, str) or not quote.strip()):
         raise ValueError("empty quote")
@@ -51,7 +158,7 @@ def resolve(reference, by_id, docs):
                 registered_paths=r.get("registry_paths", []))
 
 
-def link_answers(answers, searches, parts, rows, relations):
+def link_answers(answers, searches, parts, rows, relations, root):
     by_id = {p["pid"]: p for p in parts}
     docs = {r["path"]: r for r in rows}
     output, problems, warnings = [], [], []
@@ -72,8 +179,8 @@ def link_answers(answers, searches, parts, rows, relations):
             warnings.append({"path": r["path"], "review": "verify version authority manually", "basis": basis})
             continue
         try:
-            relations.setdefault("verified_basis", {})[r["path"]] = resolve(basis, by_id, docs)
-        except (ValueError, TypeError) as exc:
+            relations.setdefault("verified_basis", {})[r["path"]] = resolve(basis, by_id, docs, root)
+        except (ValueError, TypeError, KeyError, OSError) as exc:
             blocked.add(r["path"])
             problems.append({"path": r["path"], "invalid_authority": str(exc)})
     if not isinstance(answers, dict):
@@ -106,7 +213,7 @@ def link_answers(answers, searches, parts, rows, relations):
                     raise ValueError("state missing evidence and next action in gap")
                 if not isinstance(c.get("cite", []), list):
                     raise ValueError("cite must be a list")
-                refs = [resolve(ref, by_id, docs) for ref in c.get("cite", [])]
+                refs = [resolve(ref, by_id, docs, root) for ref in c.get("cite", [])]
                 supports = [ref for ref in refs if ref["use"] == "support"]
                 if state in POSITIVE and not supports:
                     raise ValueError("requires at least one supporting source")
@@ -123,18 +230,28 @@ def link_answers(answers, searches, parts, rows, relations):
                     r = docs[ref["path"]]
                     if ref["use"] in ("support", "against") and not in_scope(r, q):
                         raise ValueError("out of question scope: " + r["path"])
+                    if ref["use"] in ("support", "against") and ref["path"] not in search["scope"]:
+                        raise ValueError("outside registered scope: " + r["path"])
                     if ref["use"] == "support" and state == "supported":
                         if r["path"] in blocked or r.get("unresolved_registration") or r["state"] not in ("current", "unknown"):
                             raise ValueError("cannot use as active evidence, qualify or reconcile: " + r["path"])
                         if r["state"] == "unknown":
                             if q.get("current_required"):
                                 raise ValueError("question requires current version")
-                            warnings.append({"id": qid, "review": "unknown currency, restrict to this file", "pid": ref["pid"]})
+                            item_warning = {"id": qid, "review": "unknown currency, restrict to this file", "pid": ref["pid"]}
+                            if item_warning not in warnings:
+                                warnings.append(item_warning)
                 digests = [ref["sha256"] for ref in supports]
                 counts = Counter(digests)
+                if state in POSITIVE:
+                    unmatched = number_review(c, refs)
+                    if unmatched:
+                        warnings.append({"id":qid, "claim":n, "review":"numbers absent from direct excerpts; check metadata, unit and derivation", "values":unmatched})
                 item["claims"].append(dict(text=c["text"], status=state, why=c.get("why"), gap=c.get("gap"),
                                            confidence=c.get("confidence"), sources=refs, distinct_hashes=len(counts)))
-            except (ValueError, TypeError, KeyError) as exc:
+                if c.get("calculation") is not None and state in POSITIVE:
+                    item["claims"][-1]["calculation"] = c["calculation"]
+            except (ValueError, TypeError, KeyError, OSError) as exc:
                 problems.append({"id": qid, "claim": n, "error": str(exc)})
         supported = [c for c in item["claims"] if c["status"] == "supported"]
         digests = {s["sha256"] for c in supported for s in c["sources"] if s["use"] == "support"}
@@ -159,10 +276,15 @@ def review_markdown(rows, searches, relations, reports):
                 f'范围 {len(s["scope"])} 份，{s["passages_examined"]} 段，去重后 {s["distinct_hits"]} 次命中，展示 {len(s["hits"])} 条。']
         if s["alias_or_title_matches"]:
             out.append("别名或题名导航 " + fmt(s["alias_or_title_matches"]))
+        if s["truncated"]:
+            out.append("仍有未展示命中。需要全量时将本题 k 设为 " + str(s["distinct_hits"]) + " 再建库。")
         for h in s["hits"]:
-            out.append(f'- {h["pid"]} | {h["path"]} | {h["version"]} {h["state"]} | {h["loc"]}')
-            text = fmt(h["text"])
+            line = f' L{h["line"]}' if "line" in h else ""
+            out.append(f'- {h["doc_id"]}{line} | {h["pid"]} | {h["path"]} | {h["version"]} {h["state"]} | {h["loc"]}')
+            text = fmt(h.get("line_text", h["text"]))
             offsets = [i for t in h["phrases"] + h["terms"] if (i := text.casefold().find(t)) >= 0]
             start = max(0, min(offsets, default=0) - 80)
             out.append("  > " + ("…" if start else "") + text[start:start + 260] + ("…" if len(text) > start + 260 else ""))
+        for r in s.get("table_context", []):
+            out.append(f'- 补看同表 {r["doc_id"]} | {r["pid"]} | {r["loc"]} | {fmt(r["text"][:220])}')
     return "\n".join(out) + "\n"

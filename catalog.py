@@ -1,5 +1,6 @@
 """Immutable input inventory, conservative access policy and traceable text extraction."""
 import csv
+from paper_identity import canonical, header, identify
 import hashlib
 import io
 import json
@@ -90,6 +91,28 @@ def decode(blob):
         return blob.decode("utf-8"), "utf-8"
     except UnicodeDecodeError:
         return blob.decode("gb18030"), "gb18030"
+
+
+def full_text(root, record, mode="@text"):
+    """Decode a verified, authorized source. Never reconstruct physical lines from chunks."""
+    if record.get("status") != "ok" or record.get("parser") not in ("plain", "delimited"):
+        raise ValueError("raw text unavailable: " + record["path"])
+    p = root
+    for name in record["path"].split("/"):
+        p /= name
+        if p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction()):
+            raise ValueError("source link: " + str(p))
+    if root not in p.resolve().parents:
+        raise ValueError("source outside library")
+    blob = p.read_bytes()
+    if sha(blob) != record["sha256"]:
+        raise ValueError("source drift: " + record["path"])
+    s, enc = decode(blob)
+    if mode == "@text_bom" and enc in ("utf-8-sig", "utf-16"):
+        return "\ufeff" + s
+    if mode == "@text_lf":
+        return s.replace("\r\n", "\n").replace("\r", "\n")
+    return s
 
 
 class HTMLText(HTMLParser):
@@ -220,7 +243,11 @@ def extract(blob, ext, info):
 def hints(text, path):
     """Keep bibliographic strings as hints. Never promote filename matches to version authority."""
     h = {}
-    fields = {"title": "title|标题|题名", "author": "authors?|作者", "doi": "doi",
+    text = header(text)
+    identity = identify(text)
+    if identity.get("status") == "unique_label":
+        h["doi"] = next(iter(identity["labels"]))
+    fields = {"title": "title|标题|题名", "author": "authors?|作者",
               "date": "year|date|年份|日期", "source": "source|来源", "version": "version|版本"}
     for k, pattern in fields.items():
         m = re.search(r"(?im)^[\s#*\-]*(?:" + pattern + r")[\s*]*[:：=]\s*(.+)$", text[:3000])
@@ -319,7 +346,16 @@ def inventory(root, rules, deny, scan=False):
                         parts.append((loc, txt[offset:offset + 1400]))
                 r.update(status="ok" if parts else "no_text", passages=len(parts))
                 if parts:
-                    r["hints"] = hints("\n".join(t for _, t in parts[:8]), relpath)
+                    first = "\n".join(t for loc, t in parts[:80] if loc.get("page", 1) == 1)
+                    r["hints"] = hints(first, relpath)
+                    check = identify(first)
+                    if check:
+                        r["doi_check"] = check
+                        check["line_basis"] = "first extracted blocks, before bibliographic heading"
+                        expected = canonical(r["metadata"].get("doi"))
+                        if expected and expected not in check["labels"]:
+                            check.update(status="review", registered=expected)
+                            r["hints"].pop("doi", None)
                     r["text_hash"] = sha(fold(" ".join(t for _, t in parts)).encode())
                     chunks[relpath] = parts
         except PermissionError:
@@ -334,6 +370,8 @@ def inventory(root, rules, deny, scan=False):
         blocked = restricted(path, deny) or ancestors
         rows.append({"path": path, "status": "denied" if blocked else "missing", "kind": "unknown", "read": False})
     for r in rows:
+        if custom.get(r["path"], {}).get("registry_entry"):
+            r["registry_entry"] = True
         if r["status"] in FIX:
             r["remedy"] = FIX[r["status"]]
     return rows, chunks

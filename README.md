@@ -1,6 +1,6 @@
 # 可复建的科研资料库与逐论断问答
 
-版本 1.0。用途是接手一个混有旧版、备份、权限例外和残缺登记的资料目录，查清哪些文件可引用、如何定位原话、哪些问题需要补材料。适合小至中型、可逐项复核的项目档案。Agent 负责科学判断与合同转换。代码只在本地读文件、建库、复制获准副本、核实证据。
+版本 1.1。用途是接手一个混有旧版、备份、权限例外和残缺登记的资料目录，查清哪些文件可引用、如何定位原话、哪些问题需要补材料。适合小至中型、可逐项复核的项目档案。Agent 负责科学判断与合同转换。代码只在本地读文件、建库、复制获准副本、核实证据。
 
 ## 快速试用
 
@@ -16,7 +16,42 @@ exercise 应为空或不存在。该命令生成教学资料、计划与草稿�
     test,measurement,value
     T-8,sensor error,0.12 %
 
-真实命令逐步复跑如下。使用不同的输入、工作和输出目录，三者不能嵌套。脚本可从任意当前目录用绝对路径调用。不带路径选项时分别使用 /input、/app/work、/app/output。
+### 用短脚本适配真实字段
+
+正式工单优先用 SKILL.md 中的 Python 流程。代码存放在 /app/work/job.py，运行 PYTHONPATH=/skills/weekly-skill python -B /app/work/job.py。下面是一段可直接接在教学命令之后运行的本地示例，在本目录执行。它复用刚才的教学材料和计划，生成含原始正文的定制索引、逐行引文表和自定义回答字段，并自动复验。
+
+    from library import Library
+    from run import load
+    p = Library("exercise/input", "exercise/work2", "exercise/output2")
+    p.rules = load("exercise/work/plan.json")
+    p.claim("r", "现行记录每隔 23 s 取样。", {"path":"data/03-record.md", "line":3})
+    p.claim("r", "传感器 T-8 误差为 0.12 %。", {"path":"data/05-sensor.csv", "line":2})
+    p.claim("d", "未见校准温度。", status="missing", gap="需补校准记录。")
+    p.build()
+    index = p.export("docs.jsonl", "docs", key="doc_id", origin="path", digest="sha256", body="@text")
+    refs = p.export("refs.csv", "sources", query="qid", file="path", n="line", verbatim="quote")
+    p.finish(status="partial", answers=p.rows("claims", question="qid", fact="text", need="gap"),
+             sources=refs, index=index)
+
+登记与查询可用 p.register 和 p.ask 直接接 CSV、TSV、JSON 数组、JSONL 或 Python 字典列表。文件路径相对输入根目录。这些管理表默认标为 context。另有 p.read("路径") 可先加载嵌套表。用关键字将内部字段指向原始列，例如 p.register("entries.csv", path="name", id="code", sha256="digest", metadata=lambda r: {"year": r["date"][:4]})。映射时只保留显式列，字符串按键名读取，复合值用 lambda 返回。版本状态须按真实登记翻译。文件来源的管理记录按逻辑行编号提供人工核查线索。ID 不唯一时按实际路径引用。无额外映射时直接传符合计划格式的字典列表。
+
+| p.rows 的表 | 常用内部字段 |
+|---|---|
+| docs | doc_id、registered_path、path、version、state、sha256、aliases、metadata。优先从已匹配登记中每摘要取一个实体。无登记时退回可检索 document 中的各摘要代表。未解析或未解决的登记见 register 和 files。 |
+| files、register、recovery | 逐路径目录、摘要登记匹配和真实复制事件，对应 inventory.json 的 files、register 与 recovery.json。 |
+| families、duplicates、issues | 同作品、同字节副本与冲突，对应 relations.json。 |
+| queries、hits | 每个检索请求的完整记录，或逐命中增加 qid 与 rank。明文若有匹配行，提供 line、line_text 和 matching_lines。词面最佳行仅供导航。 |
+| answers、claims、sources | 完整答案，或带 qid 和 number 的逐论断、逐引文记录。claims 中的 text 为论断，sources 中的 claim 为对应论断，quote 为原话。 |
+
+p.rows("表名", 合同字段="内部字段") 可嵌入最终 JSON，p.export("文件名", "表名", ...) 支持 CSV、TSV、JSON 和 JSONL 并返回输出相对路径。输出列用点分路径取值，如 metadata.year、loc.lines.0。CSV 嵌套值保存为 JSON。明文 docs 专用选择器 @text 重新读取获准原件、核对摘要、移除 BOM，保留原始换行和全部空白。@text_bom 同时保留 BOM。@text_lf 去 BOM 并把 CRLF 和 CR 改为 LF。二进制和提取格式不拼接段落伪造原文。
+
+逐行引用可用 (文档ID, 起行, 止行) 或 {"path":"登记路径或实体路径","line":3,"end_line":4}，闭区间，可省去止行。指定 quote 时还要在限定行内逐字唯一匹配。行号按 CR、LF 或 CRLF 计数。source_span 标注去 BOM 后、未经换行归一化的原文字符范围。跨段时按真实行号和 source_span 核对，overlapping_pids 仅导航。其他格式用 [pid,原文]。
+
+p.finish 输出合同字段并独立复验。kb/delivery.json 记录投影字段和文件摘要。原样使用 p.rows 时可以从重建数据逐项对比。对手工变换过的普通列表、额外标量和手写文件，需自行设计语义和格式断言。结果文件变更会触发摘要告警。不同版本重新建库后应重新导出再 finish。
+
+### JSON 命令行备选流程
+
+使用不同的输入、工作和输出目录，三者不能嵌套。脚本可从任意当前目录用绝对路径调用。不带路径选项时分别使用 /input、/app/work、/app/output。
 
     python run.py --input exercise/input --work exercise/work --output exercise/output --scan
     python run.py --input exercise/input --work exercise/work --output exercise/output --rules exercise/work/plan.json
@@ -55,6 +90,14 @@ exercise 应为空或不存在。该命令生成教学资料、计划与草稿�
 
 同摘要、多候选时优先原路径、可解析实体、显式首选及稳定路径排序。全候选、选定实体和缺口保存在 inventory.register。显式首选不能绕开权限和摘要要求。冲突 ID 或版次需查登记后处理。受限登记已知摘要会阻止同摘要内容进入索引。对于未声明的副本，读到字节计算摘要后才可能识别，禁止读取的每条路径必须预先排除。
 
+### 管理记录、路径与同表补查
+
+问题形如 {"id1":"问题正文"} 时，ask 会转为 id、text 两列。若每个值本身为对象，外层键写入 id。通常只检索正式登记文件。要同时查询管理表时，初始化把表路径放入 context，再调用 ask 时传 roles=["document","context"] 并省去 registered_only。管理记录只能证明登记与交接情况。受限依据用 use="policy"，缺证背景用 use="background"，前驱 supersedes 用登记路径数组。
+
+register 的 prefix 可指定表中相对路径的基准目录。传 prefix="docs" 时，登记的 a.txt 在输入内按 docs/a.txt 查找。若需要交付相对该目录的实存路径，export 可用 source="@relative:docs"。找到的副本在该目录外时此映射报错，按合同处理后再导出。
+
+表格行可能只命中表头。对进入前 k 的每张表，table_context 在原排序之外再列首行和未展示的高分匹配行，每表最多 3 个补充段，每问至多 12 个段。首行可能是注释，须逐条复核。正文命中列表及其截断标记保持原样，查询覆盖仍按 hits 核对。
+
 ## 产物和回查
 
 除 result.json 和 recovered/ 外，下表均相对 output/kb。无需生成 Office 文档。
@@ -63,12 +106,12 @@ exercise 应为空或不存在。该命令生成教学资料、计划与草稿�
 |---|---|
 | inventory.json | files 逐路径记录文件或目录、状态、相对来源、权限位、是否实际读入、格式、长度、解析器、SHA-256、版次和别名。hints 为启发式提取，未验证。register 保留登记摘要、路径状态、候选和决定。 |
 | relations.json | 同字节副本、归一文本近似项、歧义别名、作品分组、版次差异和冲突。explicit_order 为假时仅比较两侧文本。增删按段落多重集计，另报次序变化并列少量样段。 |
-| index.sqlite | files 存完整目录行，aliases 存规范化别名与物理路径，passages 存正文及位置，postings 为词到段落的倒排表。可单独交接。 |
+| index.sqlite | files 存完整目录行，documents 按摘要保存登记代表及实际路径，aliases 存规范化别名与物理路径，passages 存正文段及位置，postings 为词到段落的倒排表。可单独交接。 |
 | passages.jsonl、hits.json、review.md | 原文段、问题及检索范围、命中项与精简预览。预览会截断，不能用来代替精确原文。--show 后可列多个 pid。 |
 | evidence.json | answers 按问题和论断返回证据。每条 sources 含物理路径、登记路径、ID、版本、状态、定位、原话、片段内字符范围和原件摘要。errors 记录拒绝原因，review 记录人工核查项。 |
 | rules.json、draft.json | 保存本次计划与原始草稿供复跑，正式提交结果只取核准后的内容。 |
 | recovery.json、receipt.json、changes.jsonl | 真实复制及读回摘要、本轮索引表行数和逻辑摘要、产物哈希及逐轮变动。相同副本重跑记为 reused。 |
-| check.json | 重建另一份索引，比对逻辑内容、原件提取、命中、回链、复制结果与标准答案。自定义格式需独立对账。 |
+| check.json | 重建另一份索引，比对逻辑内容、原件提取、命中、回链、复制结果、标准答案以及声明的交付映射。其他自定义格式需独立对账。 |
 
 只读查询示例，可将字符串换为实际别名。
 
@@ -89,3 +132,11 @@ exercise 应为空或不存在。该命令生成教学资料、计划与草稿�
 - 完成条件为所有原始问题和搜索 ID 已逐一对账，所有关键论断可回查或明确标记缺口，恢复目标存在且摘要匹配，合同要求的文件与字段通过逐项检查。检查通过仅覆盖记录在 check.json 的范围。受限或未完成项在最终结果中继续标明。
 
 维护入口为 catalog.py（提取与权限）、retrieval.py（登记关联与检索）、evidence.py（回链）、run.py（编排与复验）。新增解析器或规则后重新运行 example.py 并检查负控。教学文案和代码均随作品提供，无外部资料依赖。
+
+### 文献与数值复核
+
+在本目录运行 python paper_identity.py 可复验文首标签提取和冲突处理。python check_table.py 演示同表补查、跨目录登记与按摘要匹配、表格路径映射以及计算检查。它故意注入错误，最后打印检查通过信息。两者均可离线执行。
+
+paper_identity.py 从首部明确 DOI 标签提取候选，遇常见参考文献标题停止。多个冲突标签需要复核，不能用文件名或正文提到的 DOI 认定论文身份。检查结果在 inventory.json 的 doi_check 中，标签行号以首页抽取块组成的文本为准，引用请用精确的段落坐标。工具不联网验证身份。
+
+若论断含有引文中未出现的数字，evidence.py 会在 review 中提示。年份和编号也可能触发，请核实版次、方向、量纲和对象。若有两个直接引用的数值，可在 claim 中给 calculation=["1.84","-","1.21","0.63"]。示例表示差值 0.63，应在正文写明单位。脚本核对两项操作数确在支持或冲突原文中、结果确在论断中、十进制单步四则运算准确。每项最多十二位整数、十位小数。四舍五入、单位换算和多步公式请用独立代码复算。数字相同也须检查含义。

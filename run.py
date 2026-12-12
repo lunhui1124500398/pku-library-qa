@@ -12,9 +12,9 @@ from pathlib import Path, PurePosixPath
 sys.dont_write_bytecode = True
 from catalog import compact, sha, denied_patterns, inventory, rel
 from retrieval import relationships, passages, make_index, search, db_open, db_signature, match_register
-from evidence import link_answers, review_markdown
+from evidence import link_answers, preview_lines, review_markdown
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 
 def load(path):
@@ -189,7 +189,8 @@ def compile_case(root, directory, case, rules, answers):
         queries = [search(db, q, rows, parts) for q in qs]
     finally:
         db.close()
-    linked = link_answers(answers, queries, parts, rows, rels)
+    preview_lines(root, queries, rows)
+    linked = link_answers(answers, queries, parts, rows, rels, root)
     inv = {"case_id": case.get("case_id"), "denied_patterns": deny, "counts": dict(Counter(r["status"] for r in rows)),
            "indexed": sorted(chunks), "files": rows, "register": register, "restore_plan": actions + rules.get("recover", [])}
     for name, value in (("rules", rules), ("draft", answers), ("inventory", inv), ("relations", rels),
@@ -251,7 +252,20 @@ def check_replay(root, tmp, out, kb, case, rules, answers):
     if isinstance(result, dict) and "_kb_pending" in result:
         errors.append({"result": "adapt result.json to actual contract and remove _kb_pending"})
     answers_in_result = result.get("answers") if isinstance(result, dict) else None
+    custom = None
+    if "delivery_sha256" in manifest:
+        path = under(kb, "delivery.json")
+        if not path.is_file() or sha(path.read_bytes()) != manifest["delivery_sha256"]:
+            errors.append({"delivery": "missing or modified delivery manifest"})
+        else:
+            from library import verify
+            custom = load(path)
+            errors.extend(verify(root, out, inv, rels, evidence, qs, original, result, custom))
+    elif under(kb, "delivery.json").exists():
+        errors.append({"delivery": "new build, regenerate custom exports and call finish"})
     standard = isinstance(answers_in_result, list) and all(isinstance(x, dict) and "claims" in x for x in answers_in_result)
+    if custom and any(b["path"] == ["answers"] and (b["columns"] or b["table"] != "answers") for b in custom["fields"]):
+        standard = False
     if standard and answers_in_result != evidence["answers"]:
         errors.append({"result": "answers differ from replayed claims"})
     required = contract_keys(case.get("output_contract"))
@@ -263,6 +277,8 @@ def check_replay(root, tmp, out, kb, case, rules, answers):
     if not qs:
         errors.append({"search": "no questions mapped"})
     report = {"passed": not errors, "errors": errors, "standard_answers_compared": standard,
+              "delivery_files": [x["file"] for x in custom["files"]] if custom else [],
+              "delivery_fields": [x["path"] for x in custom["fields"]] if custom else [],
               "index_rebuilt": db_signature(tmp / "index.sqlite"),
               "replayed_questions": len(qs), "citations": sum(len(c["sources"]) for a in evidence["answers"] for c in a["claims"]),
               "restored_files": restored, "issues": rels["issues"], "review": evidence["review"],
@@ -273,7 +289,7 @@ def check_replay(root, tmp, out, kb, case, rules, answers):
     return int(bool(errors))
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name, default in [("input", "/input"), ("work", "/app/work"), ("output", "/app/output")]:
         parser.add_argument("--" + name, type=Path, default=Path(default))
@@ -283,7 +299,7 @@ def main():
     modes.add_argument("--scan", action="store_true", help="case.json and paths only, writes work/scan.json")
     modes.add_argument("--check", action="store_true", help="rebuild in scratch, check published evidence and result")
     modes.add_argument("--show", nargs="+", help="read exact passages by pid from the last published index")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     root, work, out = [p.resolve() for p in (args.input, args.work, args.output)]
     if not root.is_dir():
         raise ValueError("input must be an existing directory")

@@ -4,6 +4,7 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 from catalog import compact, fold, sha, matches
+from paper_identity import canonical
 
 HAN = r"[\u3400-\u9fff]+"
 STOP = set("what which in a an and on the for how was were is are to of at this where by did from with do we".split())
@@ -113,16 +114,33 @@ def passages(rows, chunks):
                    "loc": loc, "text": body}
 
 
+def unique_docs(rows):
+    """One searchable representative per digest, scoped to a supplied digest register."""
+    scoped = any(row.get("registry_entry") or ("registered" in row and row.get("role") not in {"context", "control"}) for row in rows)
+    candidates = [row for row in rows if row.get("role") == "document" and row.get("passages")
+                  and not row.get("unresolved_registration")
+                  and (not scoped or row.get("resolved_paths") or (row.get("registry_entry") and "registered" not in row))]
+    seen = set()
+    for r in sorted(candidates, key=priority):
+        if r["sha256"] not in seen:
+            seen.add(r["sha256"])
+            yield dict(r, registered_path=r.get("resolved_paths", [r["path"]])[0])
+
+
 def make_index(file, rows, parts):
     db = sqlite3.connect(file)
     try:
         db.executescript("""
         CREATE TABLE files(path TEXT PRIMARY KEY, receipt TEXT);
+        CREATE TABLE documents(doc_id,registered_path TEXT,path TEXT,version,sha256 TEXT PRIMARY KEY);
+        CREATE INDEX by_doc_id ON documents(doc_id);
         CREATE TABLE aliases(alias TEXT, path TEXT, PRIMARY KEY(alias,path)) WITHOUT ROWID;
         CREATE TABLE passages(pid TEXT PRIMARY KEY, path TEXT, loc TEXT, text TEXT, length INTEGER);
         CREATE TABLE postings(term TEXT, pid TEXT, tf INTEGER, PRIMARY KEY(term,pid)) WITHOUT ROWID;
         CREATE INDEX by_path ON passages(path);
         """)
+        db.executemany("INSERT INTO documents VALUES (?,?,?,?,?)",
+                       ((r["doc_id"], r["registered_path"], r["path"], r["version"], r["sha256"]) for r in unique_docs(rows)))
         for r in rows:
             db.execute("INSERT INTO files VALUES (?,?)", (r["path"], compact(r)))
             if r.get("passages"):
@@ -150,7 +168,7 @@ def db_signature(path):
     try:
         h = hashlib.sha256()
         counts = {}
-        for table in ("files", "aliases", "passages", "postings"):
+        for table in ("files", "documents", "aliases", "passages", "postings"):
             n = 0
             h.update(table.encode())
             for row in db.execute(f"SELECT * FROM {table} ORDER BY 1,2"):
@@ -178,6 +196,9 @@ def in_scope(r, q):
 
 def search(db, q, rows, parts):
     docs = {r["path"]: r for r in rows if r.get("passages") and in_scope(r, q)}
+    if q.get("registered_only"):
+        canonical = {path for path, in db.execute("SELECT path FROM documents")}
+        docs = {path: doc for path, doc in docs.items() if path in canonical}
     all_ids = {x["pid"]: x for x in parts if x["path"] in docs}
     queries = [q["text"]] + q.get("terms", [])
     vocabulary = sorted(set(tokens(" ".join(queries))))
@@ -226,7 +247,28 @@ def search(db, q, rows, parts):
             selected.append(item)
         used.add(r["sha256"])
     ranked = selected + extra
+    # Without changing top-k or scope, surface the first row and related matching rows.
+    # A header and a measurement are often stored as distinct passages.
+    table_rows = {}
+    shown = {h["pid"] for h in ranked[:k]}
+    def table(p):
+        return p["path"], p["loc"].get("sheet_xml")
+    for h in ranked[:k]:
+        if "row" in h["loc"]:
+            table_rows.setdefault(table(h), 0)
+    nearby = []
+    if table_rows:
+        for h in list(p for p in all_ids.values() if str(p["loc"].get("row")) == "1") + ranked[k:]:
+            key = table(h)
+            if key not in table_rows or table_rows[key] >= 3 or h["pid"] in shown or "row" not in h["loc"]:
+                continue
+            nearby.append(dict(h, doc_id=docs[h["path"]]["doc_id"]))
+            shown.add(h["pid"])
+            table_rows[key] += 1
+            if len(nearby) >= 12:
+                break
     return {"question": q, "scope": sorted(docs), "passages_examined": eligible, "index_terms": vocabulary,
+            "table_context": nearby,
             "alias_or_title_matches": navigation, "hits_before_dedup": len(ranking), "distinct_hits": len(ranked),
             "hits": ranked[:k], "truncated": len(ranked) > k}
 
@@ -293,6 +335,11 @@ def match_register(rows, rules):
                 if "family" not in f and "family" not in config.get(row["path"], {}):
                     row["family"] = f.get("id", p)
                 row["metadata"] = {**f.get("metadata", {}), **row["metadata"]}
+                check = row.get("doi_check")
+                expected_doi = canonical(f.get("metadata", {}).get("doi"))
+                if check and expected_doi and expected_doi not in check["labels"]:
+                    check.update(status="review", registered=expected_doi)
+                    row["hints"].pop("doi", None)
                 row["aliases"] = list(dict.fromkeys(row["aliases"] + f.get("aliases", []) + [p]))
                 row.setdefault("registry_paths", []).append(p)
                 if row is selected:
