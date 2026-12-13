@@ -1,5 +1,11 @@
 # 从科研资料到逐条可核查的答案
 
+## 完整版本与复现
+
+[v1 · 基础建库与逐句引用](https://github.com/lunhui1124500398/pku-library-qa/tree/9e03a153bbc6bc2475205e43a481bd122b606049)　｜　[v2 · 逐行回链与表格补查](https://github.com/lunhui1124500398/pku-library-qa/tree/48809ec8abab318f3d5bcd71674fd7d8564fe162)　｜　[v3 · 错位文件恢复与答复复验](https://github.com/lunhui1124500398/pku-library-qa/tree/af47272b3fa681585d541aea9c0d299c9d77f6c0)　｜　[v4 · 检索回查与管理记录关联](https://github.com/lunhui1124500398/pku-library-qa/tree/6bb7542e93c0cacc442d3b3878adff30eea736bb)　｜　[v5 · 登记别名与正文分开核验](https://github.com/lunhui1124500398/pku-library-qa/tree/c7384616ebd796ef0e545d9db90540f060a1d7c2)　｜　[v6 · 按工单直接交付](https://github.com/lunhui1124500398/pku-library-qa/tree/80843f6abd71b13ed82195b5c0ee24194e093c7c)
+
+每个链接指向当时完整的代码和说明。复跑时在同一版本的目录里执行 python example.py，用独立的工作目录和输出目录。第六版的小型明文流程另用 python -B small_test.py 核验。需要可独立复建的索引时可按 FULL.md 运行。
+
 版本 1.5。小型明文资料按工单直接交付。遇到 PDF、Office、持久化全文检索或需独立重建整库时，按 [完整流程](FULL.md) 运行。输入受限或变化时先核实授权与实际字节，保留原件。
 
 ## 小库交接
