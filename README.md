@@ -1,12 +1,18 @@
 # 从科研资料到逐条可核查的答案
 
-## 完整版本与复现
+版本 1.6。按 [SKILL.md](SKILL.md) 在工作目录映射原登记与实际请求，交付答复、索引和证据。交接人用同一批原件和输出运行 `python run.py --check`，无需作者的工作目录。自测可在空目录副本运行 `python -B check_order.py` 与 `python -B check_links.py`。更多建库参数见 [完整流程](FULL.md)。
 
-[v1 · 基础建库与逐句引用](https://github.com/lunhui1124500398/pku-library-qa/tree/9e03a153bbc6bc2475205e43a481bd122b606049)　｜　[v2 · 逐行回链与表格补查](https://github.com/lunhui1124500398/pku-library-qa/tree/48809ec8abab318f3d5bcd71674fd7d8564fe162)　｜　[v3 · 错位文件恢复与答复复验](https://github.com/lunhui1124500398/pku-library-qa/tree/af47272b3fa681585d541aea9c0d299c9d77f6c0)　｜　[v4 · 检索回查与管理记录关联](https://github.com/lunhui1124500398/pku-library-qa/tree/6bb7542e93c0cacc442d3b3878adff30eea736bb)　｜　[v5 · 登记别名与正文分开核验](https://github.com/lunhui1124500398/pku-library-qa/tree/c7384616ebd796ef0e545d9db90540f060a1d7c2)　｜　[v6 · 按工单直接交付](https://github.com/lunhui1124500398/pku-library-qa/tree/80843f6abd71b13ed82195b5c0ee24194e093c7c)
+## 从工单到最后一份文件
 
-每个链接指向当时完整的代码和说明。复跑时在同一版本的目录里执行 python example.py，用独立的工作目录和输出目录。第六版的小型明文流程另用 python -B small_test.py 核验。需要可独立复建的索引时可按 FULL.md 运行。
+用 `p.expect(questions=问题编号列表, searches=精确查件编号列表, documents=需交索引的编号列表, restored=应恢复的输出相对路径列表, files={"index":"index.jsonl"})` 登记要求。各项可省略，空列表明确要求零项。请从原工单和登记取值。不要从交付结果反推要求。编号按实际交付类型给出，问题与查件用字符串。序列核对重数，单个查件内的排序另由查询重放检查。documents 只用于每个可索引登记件各有一个唯一摘要的清单。多登记共用字节时核对 inventory.json 的登记状态，再自定义映射。对解析失败或受限件明确保留缺口，不得默认为不存在。
 
-版本 1.5。小型明文资料按工单直接交付。遇到 PDF、Office、持久化全文检索或需独立重建整库时，按 [完整流程](FULL.md) 运行。输入受限或变化时先核实授权与实际字节，保留原件。
+- 按原合同输出列表用 p.rows("lookups", id="id", doc_ids="doc_ids")，字典用 p.found()。前驱关系来自获准登记项，在可证明的单一链上先排序，再保留命中成员。分叉、前驱缺失、跨系列等多件顺序无法证明时拒绝强排。
+- 答复字典用 p.replies()，列表加 key="id"。按原合同拆分答案与引文时用 p.replies(evidence=None)，另用 p.export("evidence.csv","sources", question="qid", id="doc_id", version="version", path="path", line="line", quote="quote")。缺证元组引文默认作为背景。用字典可显式标 policy、against 等角色。若几类论断合并，给 statuses 逐题指定真实状态。
+- 默认恢复到 recovered 下。Library(restore_root="restored") 可改目录，空串表示从输出根起算。只向原工单授权的位置复制。复制不能覆盖异件，输出表和恢复目标必须分开。保留 kb/recovery.json 原因、来源和目标核对证据。撤回前区分新建和复用，只移除摘要未变的本次新建副本。
+- 引文从物理行或提取片段回查。长行跨片段时 pid 为空，passage_spans 逐段给出 pid、原文区间与片段区间，source_only_spans 单列只在原件出现的分隔空白。用原文和 source_span 核对整句，或逐个 --show 核实实际片段。字符区间从零起，右端不含。导出时保留实存位置和行号或完整的多段定位。
+- expect 会检查已声明集合、映射表与导出路径，并检查常见 JSON 类型、必填项、枚举、数组大小和显式禁用的附加字段。只涵盖指定的简单结构。kb/check.json 列出核对范围和人工复核项。使用 p.rows、p.replies、p.found 原对象才能保留重放信息。逐项读回自写字段，确认文字、权限、证据含义及结论。需要保留部分结果时，单列缺失 ID 和原因，按合同写 partial，再检查实际交付子集。
+
+finish 会先从原资料复建并检查交付文件，通过后才替换 result.json。同一工单再次用 Library.build 建库时，旧版已签收的结果会在工作目录以 previous-摘要.json 留底，输出先改为 partial。若旧结果曾被手工修改，请换空目录。要保留上次完整交付，请另存整个输出目录，单独的结果 JSON 不含附件。
 
 ## 小库交接
 
@@ -214,3 +220,9 @@ kb/reach.json 逐题回看答案实际用过的支持段和反证段。保持当
 paper_identity.py 从首部明确 DOI 标签提取候选，遇常见参考文献标题停止。多个冲突标签需要复核，不能用文件名或正文提到的 DOI 认定论文身份。检查结果在 inventory.json 的 doi_check 中，标签行号以首页抽取块组成的文本为准，引用请用精确的段落坐标。工具不联网验证身份。
 
 若论断含有引文中未出现的数字，evidence.py 会在 review 中提示。年份和编号也可能触发，请核实版次、方向、量纲和对象。若有两个直接引用的数值，可在 claim 中给 calculation=["1.84","-","1.21","0.63"]。示例表示差值 0.63，应在正文写明单位。脚本核对两项操作数确在支持或冲突原文中、结果确在论断中、十进制单步四则运算准确。每项最多十二位整数、十位小数。四舍五入、单位换算和多步公式请用独立代码复算。数字相同也须检查含义。
+
+## 历史快照
+
+本页为当前版本。需要重放旧结果时请使用对应快照中的说明和全部文件。
+
+[v1 · 基础建库与逐句引用](https://github.com/lunhui1124500398/pku-library-qa/tree/9e03a153bbc6bc2475205e43a481bd122b606049)　｜　[v2 · 逐行回链与表格补查](https://github.com/lunhui1124500398/pku-library-qa/tree/48809ec8abab318f3d5bcd71674fd7d8564fe162)　｜　[v3 · 错位文件恢复与答复复验](https://github.com/lunhui1124500398/pku-library-qa/tree/af47272b3fa681585d541aea9c0d299c9d77f6c0)　｜　[v4 · 检索回查与管理记录关联](https://github.com/lunhui1124500398/pku-library-qa/tree/6bb7542e93c0cacc442d3b3878adff30eea736bb)　｜　[v5 · 登记别名与正文分开核验](https://github.com/lunhui1124500398/pku-library-qa/tree/c7384616ebd796ef0e545d9db90540f060a1d7c2)　｜　[v6 · 按工单直接交付](https://github.com/lunhui1124500398/pku-library-qa/tree/80843f6abd71b13ed82195b5c0ee24194e093c7c)

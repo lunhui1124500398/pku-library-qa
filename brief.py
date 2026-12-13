@@ -52,8 +52,13 @@ def brief(inv, relations, report, searches, reach):
                     lines.append("- " + title + " " + cell(claim[k]))
             for s in claim["sources"]:
                 pos = f'L{s["line"]}–L{s["end_line"]}' if "line" in s else cell(s["loc"])
+                navigation = cell(s["pid"]) if s["pid"] else "、".join(
+                    f'{cell(piece["pid"])} [{piece["passage_span"][0]}, {piece["passage_span"][1]})'
+                    for piece in s["passage_spans"])
+                if s.get("source_only_spans"):
+                    navigation += " · 段间空白见原文字符区间 " + cell(s["source_only_spans"])
                 lines.append(f'- {labels[s["use"]]} · {cell(s["doc_id"])} · {cell(s["version"])} '
-                             f'({cell(s["state"])}) · {cell(s["path"])} · {pos} · {cell(s["pid"])}'
+                             f'({cell(s["state"])}) · {cell(s["path"])} · {pos} · {navigation}'
                              f'  \n  {cell(s["quote"])}')
     if report["review"]:
         lines.extend(["", "## 需人工核实", ""])

@@ -154,6 +154,48 @@ def lines(s, base, key="lines"):
             length += len(line)
 
 
+def text_blocks(source, ext):
+    """Yield exact slices of decoded text. Physical lines use CR, LF or CRLF."""
+    stream = io.StringIO(source, newline="")
+    if ext in ("csv", "tsv"):
+        rows = csv.reader(stream, delimiter="," if ext == "csv" else "\t", strict=True)
+        first, start = 1, 0
+        for number, _ in enumerate(rows, 1):
+            stop = stream.tell()
+            end = start + len(source[start:stop].rstrip("\r\n"))
+            yield {"row": number, "lines": [first, rows.line_num], "source_span": [start, end]}, source[start:end]
+            first, start = rows.line_num + 1, stop
+        return
+    first, start, end, length = 0, 0, 0, 0
+    heading = ""
+    for number, raw in enumerate(stream, 1):
+        offset = stream.tell() - len(raw)
+        line = raw.rstrip("\r\n")
+        if ext in ("jsonl", "ndjson"):
+            yield {"lines": [number, number], "source_span": [offset, offset + len(line)]}, line
+            continue
+        content = line.rstrip()
+        title = re.match(r"^#{1,6}\s+(.+)", content)
+        if first and (not content or title or length + len(content) > 750):
+            loc = {"lines": [first, number - 1], "source_span": [start, end]}
+            if heading:
+                loc["heading"] = heading
+            yield loc, source[start:end]
+            first, length = 0, 0
+        if title:
+            heading = title[1][:120]
+        if content:
+            if not first:
+                first, start = number, offset
+            end = offset + len(line)
+            length += len(content)
+    if first:
+        loc = {"lines": [first, number], "source_span": [start, end]}
+        if heading:
+            loc["heading"] = heading
+        yield loc, source[start:end]
+
+
 def office(blob, ext, info):
     def tag(el):
         return el.tag.rsplit("}", 1)[-1]
@@ -222,22 +264,13 @@ def extract(blob, ext, info):
         info.update(parser="plain", encoding=enc)
         if ext in ("csv", "tsv"):
             info["parser"] = "delimited"
-            rows = csv.reader(io.StringIO(s, newline=""), delimiter="," if ext == "csv" else "\t", strict=True)
-            raw = s.splitlines(keepends=True)
-            prev = 0
-            for n, row in enumerate(rows, 1):
-                yield {"row": n, "lines": [prev + 1, rows.line_num]}, "".join(raw[prev:rows.line_num]).strip()
-                prev = rows.line_num
-        elif ext in ("html", "htm"):
+        if ext in ("html", "htm"):
             parser = HTMLText()
             parser.feed(s)
             info["parser"] = "HTML text"
             yield from lines("".join(parser.out), {}, "renderless_lines")
-        elif ext in ("jsonl", "ndjson"):
-            for i, line in enumerate(s.splitlines(), 1):
-                yield {"lines": [i, i]}, line
         else:
-            yield from lines(s, {})
+            yield from text_blocks(s, ext)
 
 
 def hints(text, path):
@@ -345,9 +378,12 @@ def inventory(root, rules, deny, scan=False):
                     if not txt.strip():
                         continue
                     for offset in range(0, len(txt), 1400):
-                        if len(txt) > 1400:
-                            loc = dict(loc, char_offset=offset)
-                        parts.append((loc, txt[offset:offset + 1400]))
+                        part = txt[offset:offset + 1400]
+                        position = dict(loc, char_offset=offset) if len(txt) > 1400 else dict(loc)
+                        if "source_span" in loc:
+                            start = loc["source_span"][0] + offset
+                            position["source_span"] = [start, start + len(part)]
+                        parts.append((position, part))
                 r.update(status="ok" if parts else "no_text", passages=len(parts))
                 if parts:
                     first = "\n".join(t for loc, t in parts[:80] if loc.get("page", 1) == 1)

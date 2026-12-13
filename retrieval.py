@@ -223,6 +223,40 @@ def management_context(docs, eligible, top, shown):
     return found[:6]
 
 
+def version_chain(entries, anchor):
+    """Return the oldest-first connected chain containing anchor, or no provable order."""
+    successors = defaultdict(set)
+    for path, entry in entries.items():
+        for older in entry["supersedes"]:
+            successors[older].add(path)
+    seen = set()
+    path = anchor
+    while path in entries and path not in seen:
+        seen.add(path)
+        predecessors = set(entries[path]["supersedes"])
+        if not predecessors:
+            break
+        if len(predecessors) != 1:
+            return []
+        path = predecessors.pop()
+    else:
+        return []  # Missing or unreadable predecessor, or cycle.
+    ordered, families = [], set()
+    while True:
+        ordered.append(path)
+        if entries[path]["family"] is not None:
+            families.add(entries[path]["family"])
+        newer = successors[path]
+        if not newer:
+            return ordered if len(families) <= 1 else []
+        if len(newer) != 1:
+            return []
+        child = next(iter(newer))
+        if set(entries[child]["supersedes"]) != {path}:
+            return []
+        path = child
+
+
 def exact_lookup(q, rows, root):
     """Resolve exact aliases or literal text on accessible registered documents only."""
     mode = "alias" if "exact_alias" in q else "body"
@@ -235,11 +269,16 @@ def exact_lookup(q, rows, root):
     if order not in ("path", "newest", "oldest"):
         raise ValueError("sequence must be path, newest or oldest")
     matched, skipped, searched = [], [], []
+    entries = {}
     for r in rows:
-        if (r.get("role") != "document" or not r.get("passages") or r.get("unresolved_registration")
-                or not in_scope(r, q)):
+        if r.get("role") != "document" or not r.get("passages") or r.get("unresolved_registration"):
             continue
         if not r.get("registrations"):
+            continue
+        # Registration metadata may prove order through editions outside the requested matches.
+        for entry in r["registrations"]:
+            entries[entry["path"]] = entry
+        if not in_scope(r, q):
             continue
         if mode == "body":
             if r.get("parser") not in ("plain", "delimited"):
@@ -254,27 +293,18 @@ def exact_lookup(q, rows, root):
                                 version=r["version"], predecessors=entry["supersedes"], family=entry["family"],
                                 sha256=r["sha256"], state=r["state"]))
     matched.sort(key=lambda r: r["registered_path"])
-    source = {m["registered_path"]: m for m in matched}
     problem = "unsupported_literal_text" if skipped else None
     if len({m["doc_id"] for m in matched}) != len(matched):
         problem = "nonunique_document_id"
     if not problem and len(matched)>1 and order != "path":
-        # Only a single explicit chain orders documents. No guessing from dates or names.
-        old = {p for m in matched for p in m["predecessors"]}
-        heads = set(source) - old
-        seq = []
-        while len(heads) == 1:
-            head = heads.pop()
-            if head not in source:
-                break
-            node = source.pop(head)
-            seq.append(node)
-            heads = set(node["predecessors"])
-        if (source or heads or not seq or seq[-1]["predecessors"]
-                or len({m["family"] for m in matched if m["family"] is not None}) > 1):
+        chain = version_chain(entries, matched[0]["registered_path"])
+        by_path = {m["registered_path"]: m for m in matched}
+        if not by_path.keys() <= set(chain):
             problem = "nonlinear_or_incomplete_chain"
         else:
-            matched = seq if order == "newest" else seq[::-1]
+            if order == "newest":
+                chain.reverse()
+            matched = [by_path[p] for p in chain if p in by_path]
     return dict(id=q["id"], mode=mode, term=term, order=order, problem=problem, records=matched,
                 searched=sorted(searched), skipped=sorted(skipped),
                 doc_ids=None if problem else [m["doc_id"] for m in matched])

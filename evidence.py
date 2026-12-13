@@ -87,14 +87,34 @@ def line_source(root, ref, docs, by_id):
     start = starts[a-1] + offset
     line = a + len(re.findall(r"\r\n|\n|\r", span[:offset]))
     end_line = line + len(re.findall(r"\r\n|\n|\r", quote))
-    nearby = [p["pid"] for p in by_id.values() if p["path"] == r["path"] and "lines" in p["loc"]
-              and p["loc"]["lines"][0] <= end_line and p["loc"]["lines"][1] >= line]
-    if not nearby:
+    end = start + len(quote)
+    pieces, gaps = [], []
+    cursor = start
+    for p in by_id.values():
+        if p["path"] != r["path"] or "source_span" not in p["loc"]:
+            continue
+        left, right = p["loc"]["source_span"]
+        a, b = max(left, start), min(right, end)
+        if a >= b:
+            continue
+        if a < cursor or p["text"][a-left:b-left] != source[a:b]:
+            raise ValueError("indexed passage disagrees with cited source range")
+        if cursor < a:
+            gaps.append([cursor, a])
+        pieces.append(dict(pid=p["pid"], source_span=[a, b], passage_span=[a-left, b-left]))
+        cursor = b
+    if not pieces:
         raise ValueError("no indexed text at cited lines")
+    if cursor < end:
+        gaps.append([cursor, end])
+    if any(source[a:b].strip() for a, b in gaps):
+        raise ValueError("unindexed content within cited source range")
     use = ref.get("use", "support")
     if use not in ("support", "against", "background", "policy"):
         raise ValueError("unknown use")
-    return dict(pid=nearby[0], overlapping_pids=nearby, path=r["path"], doc_id=r["doc_id"], version=r["version"],
+    pid = pieces[0]["pid"] if len(pieces) == 1 and not gaps else None
+    return dict(pid=pid, overlapping_pids=[p["pid"] for p in pieces], passage_spans=pieces,
+                source_only_spans=gaps, path=r["path"], doc_id=r["doc_id"], version=r["version"],
                 state=r["state"], sha256=r["sha256"], registered_paths=r.get("registry_paths", []), use=use,
                 loc={"lines": [line, end_line]}, line=line, end_line=end_line, source_span=[start, start + len(quote)],
                 parser=r["parser"], quote=quote)
@@ -156,6 +176,8 @@ def resolve(reference, by_id, docs, root):
         if key == "path" and reference.get("path") in r.get("resolved_paths", []):
             continue
         actual = p.get(key, r.get(key))
+        if key == "loc" and isinstance(reference.get(key), dict) and "source_span" not in reference[key]:
+            actual = {k: v for k, v in actual.items() if k != "source_span"}
         if key in reference and reference[key] != actual:
             raise ValueError("mismatch: " + key)
     role = reference.get("use", "support")
@@ -167,7 +189,11 @@ def resolve(reference, by_id, docs, root):
         raise ValueError("quote differs from extracted passage " + p["pid"])
     if p["text"].find(quote, start + 1) != -1:
         raise ValueError("quote repeats in passage, extend it or cite whole pid " + p["pid"])
-    return dict(pid=p["pid"], path=p["path"], version=p["version"], state=p["state"], loc=p["loc"],
+    position = {}
+    if "source_span" in p["loc"]:
+        offset = p["loc"]["source_span"][0] + start
+        position["source_span"] = [offset, offset + len(quote)]
+    return dict(**position, pid=p["pid"], path=p["path"], version=p["version"], state=p["state"], loc=p["loc"],
                 doc_id=r["doc_id"], sha256=r["sha256"], use=role, quote=quote,
                 passage_span=[start, start + len(quote)], parser=r["parser"],
                 registered_paths=r.get("registry_paths", []))
@@ -232,7 +258,8 @@ def link_answers(answers, searches, parts, rows, relations, root):
                 supports = [ref for ref in refs if ref["use"] == "support"]
                 if state in POSITIVE and not supports:
                     raise ValueError("requires at least one supporting source")
-                if state == "conflict" and (len({(ref["pid"], ref["quote"]) for ref in refs if ref["use"] in ("support", "against")}) < 2
+                if state == "conflict" and (len({(ref["path"], tuple(ref.get("source_span", [ref["pid"]])), ref["quote"])
+                                                for ref in refs if ref["use"] in ("support", "against")}) < 2
                                             or not any(ref["use"] == "against" for ref in refs)):
                     raise ValueError("conflict needs distinct support and against excerpts")
                 if state in NEGATIVE and supports:
@@ -253,7 +280,11 @@ def link_answers(answers, searches, parts, rows, relations, root):
                         if r["state"] == "unknown":
                             if q.get("current_required"):
                                 raise ValueError("question requires current version")
-                            item_warning = {"id": qid, "review": "unknown currency, restrict to this file", "pid": ref["pid"]}
+                            item_warning = {"id": qid, "review": "unknown currency, restrict to this file", "path": r["path"]}
+                            if ref["pid"]:
+                                item_warning["pid"] = ref["pid"]
+                            else:
+                                item_warning["pids"] = ref["overlapping_pids"]
                             if item_warning not in warnings:
                                 warnings.append(item_warning)
                 digests = [ref["sha256"] for ref in supports]

@@ -16,7 +16,7 @@ from evidence import link_answers, preview_lines, review_markdown
 from brief import brief
 from reach import diagnose
 
-VERSION = "1.3"
+VERSION = "1.6"
 
 
 def load(path):
@@ -59,6 +59,9 @@ def under(base, relative):
 
 def contract_keys(contract):
     if isinstance(contract, dict):
+        for key in ("result.json", "result_json", "schema", "json_schema"):
+            if isinstance(contract.get(key), dict):
+                return contract_keys(contract[key])
         if isinstance(contract.get("required"), list):
             return contract_keys(contract["required"])
         for k in ("fields", "required_fields", "properties"):
@@ -115,7 +118,7 @@ def string_list(value, field):
 
 
 def validate_rules(rules):
-    allowed = {"deny", "expected", "files", "questions", "recover"}
+    allowed = {"deny", "expected", "files", "questions", "recover", "restore_root"}
     if not isinstance(rules, dict) or set(rules) - allowed:
         raise ValueError("rules may contain only " + ", ".join(sorted(allowed)))
     for key in ("deny", "expected"):
@@ -135,6 +138,10 @@ def validate_rules(rules):
             raise ValueError(f"{p}: use a complete SHA-256 from the authorized register")
     if not isinstance(rules.get("recover", []), list):
         raise ValueError("recover must be an array")
+    prefix = rules.get("restore_root", "recovered")
+    if not isinstance(prefix, str) or (prefix and (
+            any(x in ("", ".", "..") for x in prefix.split("/")) or ":" in prefix or "\\" in prefix)):
+        raise ValueError("restore_root must be a relative directory or an empty string")
 
 
 def recovery(root, out, rows, operations, check=False):
@@ -153,7 +160,12 @@ def recovery(root, out, rows, operations, check=False):
             data = under(root, src).read_bytes()
             if sha(data) != r["sha256"]:
                 raise ValueError("source changed during run")
-            dst = under(out / "recovered", target)
+            prefix = op.get("restore_root", "recovered")
+            if not isinstance(target, str) or not target or target.startswith(("/", "\\")):
+                raise ValueError("expected relative recovery target")
+            dst = under(out, (prefix + "/" if prefix else "") + target)
+            if dst.relative_to(out).parts[0].casefold() in {"kb", "result.json"}:
+                raise ValueError("reserved recovery path")
             if not dst.exists():
                 if check:
                     raise ValueError("missing restored file")
@@ -181,6 +193,8 @@ def compile_case(root, directory, case, rules, answers):
     deny = denied_patterns(case, rules)
     rows, chunks = inventory(root, rules, deny)
     register, actions, unresolved = match_register(rows, rules)
+    if "restore_root" in rules:
+        actions = [dict(a, restore_root=rules["restore_root"]) for a in actions]
     rels = relationships(rows, chunks)
     rels["issues"].extend(unresolved)
     parts = list(passages(rows, chunks))
@@ -221,7 +235,7 @@ def latest_changes(previous, inv):
             for p in sorted(set(old) | set(new)) if old.get(p) != new.get(p)]
 
 
-def check_replay(root, tmp, out, kb, case, rules, answers):
+def check_replay(root, tmp, out, kb, case, rules, answers, pending=None):
     inv, rels, evidence, qs = compile_case(root, tmp, case, rules, answers)
     errors = evidence["errors"][:]
     manifest = load(kb / "receipt.json")
@@ -248,24 +262,33 @@ def check_replay(root, tmp, out, kb, case, rules, answers):
     original = load(receipt_path)
     if len(original) != len(restored) or any(not r.get("verified") for r in original):
         errors.append({"recovery": "prior recovery incomplete"})
+    for logged, current in zip(original, restored):
+        if any(logged.get(k) != current.get(k) for k in
+               ("requested", "destination", "source_sha256", "destination_sha256")):
+            errors.append({"recovery": "saved operation differs from replay"})
     for operation in restored:
         if not operation["verified"]:
             errors.append(operation)
-    result = load(under(out, "result.json"))
+    raw = pending[0] if pending else under(out, "result.json").read_bytes()
+    result = json.loads(raw.decode("utf-8-sig"))
     if not isinstance(result, dict) or not case.get("case_id") or result.get("case_id") != case.get("case_id"):
         errors.append({"result": "missing or wrong case_id"})
     if isinstance(result, dict) and "_kb_pending" in result:
         errors.append({"result": "adapt result.json to actual contract and remove _kb_pending"})
     answers_in_result = result.get("answers") if isinstance(result, dict) else None
     custom = None
-    if "delivery_sha256" in manifest:
+    if pending:
+        from library import verify
+        custom = json.loads(pending[1])
+        errors.extend(verify(root, out, inv, rels, evidence, qs, original, result, custom, case, raw))
+    elif "delivery_sha256" in manifest:
         path = under(kb, "delivery.json")
         if not path.is_file() or sha(path.read_bytes()) != manifest["delivery_sha256"]:
             errors.append({"delivery": "missing or modified delivery manifest"})
         else:
             from library import verify
             custom = load(path)
-            errors.extend(verify(root, out, inv, rels, evidence, qs, original, result, custom))
+            errors.extend(verify(root, out, inv, rels, evidence, qs, original, result, custom, case))
     elif under(kb, "delivery.json").exists():
         errors.append({"delivery": "new build, regenerate custom exports and call finish"})
     standard = isinstance(answers_in_result, list) and all(isinstance(x, dict) and "claims" in x for x in answers_in_result)
@@ -282,19 +305,30 @@ def check_replay(root, tmp, out, kb, case, rules, answers):
     if not qs:
         errors.append({"search": "no questions mapped"})
     report = {"passed": not errors, "errors": errors, "standard_answers_compared": standard,
+              "workorder": custom.get("expected") if custom else None,
               "delivery_files": [x["file"] for x in custom["files"]] if custom else [],
               "delivery_fields": [x["path"] for x in custom["fields"]] if custom else [],
               "index_rebuilt": db_signature(tmp / "index.sqlite"),
               "replayed_questions": len(qs), "citations": sum(len(c["sources"]) for a in evidence["answers"] for c in a["claims"]),
               "restored_files": restored, "issues": rels["issues"], "review": evidence["review"],
               "scope": "Checks replay of kb evidence and index, recovery hashes and result top-level key hints. Review final answer meaning and custom contract manually."}
+    if pending and not errors:
+        # Verify against a fresh rebuild first. The completed answer is the last
+        # file installed, so a failed rebuild never publishes a completed draft.
+        manifest["delivery_sha256"] = sha(pending[1])
+        atomic(under(kb, "delivery.json"), pending[1])
+        atomic(under(kb, "receipt.json"), pretty(manifest))
+        dst = under(out, "result.json")
+        atomic(dst, raw)
+        if dst.read_bytes() != raw:
+            raise ValueError("cannot read back result.json")
     atomic(kb / "check.json", pretty(report))
     print(compact({"passed": not errors, "errors": errors[:8], "citations": report["citations"],
                    "review": len(report["review"]), "issues": len(rels["issues"]), "report": "kb/check.json"}))
     return int(bool(errors))
 
 
-def main(argv=None):
+def main(argv=None, *, pending=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name, default in [("input", "/input"), ("work", "/app/work"), ("output", "/app/output")]:
         parser.add_argument("--" + name, type=Path, default=Path(default))
@@ -341,7 +375,7 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(dir=work) as td:
         tmp = Path(td)
         if args.check:
-            return check_replay(root, tmp, out, kb, case, rules, answers)
+            return check_replay(root, tmp, out, kb, case, rules, answers, pending)
         inv, rels, linked, queries = compile_case(root, tmp, case, rules, answers)
         restored = recovery(root, out, inv["files"], inv["restore_plan"])
         atomic(tmp / "recovery.json", pretty(restored))

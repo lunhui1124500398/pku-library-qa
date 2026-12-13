@@ -57,7 +57,7 @@ class Keyed(dict):
 
 def reply_view(datasets, *, statuses=None, citations=None, key=None, status="status",
                answer="answer", evidence="evidence", sep=""):
-    names = [status, answer, evidence] + ([] if key is None else [key])
+    names = [status, answer] + ([] if evidence is None else [evidence]) + ([] if key is None else [key])
     if not isinstance(sep, str) or not all(isinstance(n, str) and n.strip() for n in names) or len(set(names)) != len(names):
         raise ValueError("reply field names must be distinct and nonempty, sep must be a string")
     if citations is not None:
@@ -91,11 +91,14 @@ def reply_view(datasets, *, statuses=None, citations=None, key=None, status="sta
                 raise ValueError(f"{qid}: missing support for a positive claim")
             for source in c["sources"]:
                 try:
+                    check_locator(source, citations)
                     projected = {k: project(source, v) for k, v in citations.items()} if citations else source
                 except (KeyError, IndexError, TypeError) as exc:
                     raise ValueError(f"{qid}: citation field unavailable: {exc}") from exc
                 refs.setdefault(compact(projected), projected)
-        row = {status: label, answer: sep.join(c["text"] for c in claims), evidence: deepcopy(list(refs.values()))}
+        row = {status: label, answer: sep.join(c["text"] for c in claims)}
+        if evidence is not None:
+            row[evidence] = deepcopy(list(refs.values()))
         if key is None:
             result[qid] = row
         else:
@@ -114,8 +117,25 @@ def project(row, key):
     return field(row, key)
 
 
+def check_locator(row, columns):
+    if columns and row.get("pid") is None and row.get("overlapping_pids"):
+        fields = set(columns.values())
+        if "passage_spans" not in fields and "overlapping_pids" not in fields and not (
+                fields & {"line", "source_span"} and
+                (fields & {"doc_id", "path", "sha256"} or
+                 any(str(f).startswith("@relative:") for f in fields))):
+            raise ValueError("multi-part citation needs passage_spans or source identity and physical location")
+
+
 def select(root, datasets, table, columns):
+    if table == "lookup_map":
+        result = Keyed({r["id"]: r["doc_ids"] for r in select(root, datasets, "lookups", {})})
+        result.spec = dict(table=table, columns={})
+        return result
     records = datasets[table]
+    if table == "sources":
+        for r in records:
+            check_locator(r, columns)
     if table == "lookups":
         for r in records:
             if r["problem"]:
@@ -165,10 +185,12 @@ def bindings(value, path=()):
             yield from bindings(child, path + (k,))
 
 
-def verify(root, out, inv, relations, evidence, queries, recovered, result, plan):
+def verify(root, out, inv, relations, evidence, queries, recovered, result, plan, case=None, result_bytes=None):
     """Recompute projections from freshly reindexed originals, including raw full text."""
     datasets = data_sets(inv, relations, evidence, queries, recovered)
     issues = []
+    from workorder import inspect_order
+    issues.extend(inspect_order(case or {}, result, datasets, plan))
     for spec in plan["files"] + plan["fields"]:
         try:
             if spec["table"] == "replies":
@@ -188,13 +210,14 @@ def verify(root, out, inv, relations, evidence, queries, recovered, result, plan
                     raise ValueError("different rows or fields")
         except (KeyError, IndexError, ValueError, TypeError, OSError) as exc:
             issues.append({"delivery": spec.get("file", spec.get("path")), "error": str(exc)})
-    if sha((out / "result.json").read_bytes()) != plan.get("result_sha256"):
+    if sha(result_bytes if result_bytes is not None else (out / "result.json").read_bytes()) != plan.get("result_sha256"):
         issues.append({"delivery": "result.json changed after finish"})
     return issues
 
 
 class Library:
-    def __init__(self, source="/input", work="/app/work", output="/app/output", *, deny=(), context=()):
+    def __init__(self, source="/input", work="/app/work", output="/app/output", *, deny=(), context=(),
+                 restore_root="recovered"):
         self.root, self.work, self.out = roots = [Path(x).resolve() for x in (source, work, output)]
         if len(set(roots)) != 3 or any(x in y.parents for x in roots for y in roots):
             raise ValueError("use disjoint roots")
@@ -204,6 +227,9 @@ class Library:
         self.rules = {"deny": [deny] if isinstance(deny, str) else list(deny),
                       "files": {rel(p): {"role": "context"} for p in ([context] if isinstance(context, str) else context)}}
         self.draft, self.exports = {}, []
+        if restore_root != "recovered":
+            self.rules["restore_root"] = restore_root
+        self.expected = {}
         self.tables = None
 
     def read(self, name):
@@ -256,7 +282,8 @@ class Library:
     def claim(self, qid, text, *refs, **details):
         def expand(ref):
             if isinstance(ref, tuple) and len(ref) in (2, 3) and isinstance(ref[1], int):
-                return {"doc_id": ref[0], "line": ref[1], "end_line": ref[-1]}
+                use = "background" if details.get("status") in {"missing", "restricted", "failed"} else "support"
+                return {"doc_id": ref[0], "line": ref[1], "end_line": ref[-1], "use": use}
             return ref
         self.draft.setdefault(str(qid), []).append(dict(text=text, cite=[expand(x) for x in refs], **details))
         self.tables = None
@@ -266,6 +293,17 @@ class Library:
         plan, draft = self.work / "plan.json", self.work / "answers.json"
         atomic(plan, pretty(self.rules))
         atomic(draft, pretty(self.draft))
+        # Keep a previous signed-off result away from the new batch. Do not
+        # overwrite an independently edited answer or silently reuse a stale one.
+        dst = under(self.out, "result.json")
+        signed = under(self.kb, "delivery.json")
+        if dst.exists() and signed.is_file() and "_kb_pending" not in load(dst):
+            old = dst.read_bytes()
+            if load(signed).get("result_sha256") != sha(old) or load(dst).get("case_id") != self.case.get("case_id"):
+                raise ValueError("existing result edited or from another case; use a fresh output directory")
+            atomic(under(self.work, "previous-" + sha(old) + ".json"), old)
+            atomic(dst, pretty({"case_id": self.case["case_id"], "status": "partial",
+                                "_kb_pending": "Rebuilding library. Check attachments and finish again."}))
         main(self.args + ["--rules", str(plan), "--answers", str(draft)])
         self.snapshot = compact([self.rules, self.draft])
         self.tables = data_sets(*(load(self.kb / (n + ".json")) for n in ("inventory", "relations", "evidence", "hits", "recovery")))
@@ -277,6 +315,19 @@ class Library:
         if any(callable(v) for v in columns.values()):
             raise ValueError("use field names in export selectors or transform rows in Python")
         return select(self.root, self.tables, table, columns)
+
+    def found(self):
+        """Exact searches as an ID -> ordered document IDs object, checked during replay."""
+        return self.rows("lookup_map")
+
+    def expect(self, *, questions=None, searches=None, documents=None, restored=None, files=None):
+        """Pass the IDs, output paths and field -> filename pairs from the original order."""
+        self.expected = {k: list(v) for k, v in dict(questions=questions, searches=searches,
+                         documents=documents, restored=restored).items() if v is not None}
+        if files is not None:
+            self.expected["files"] = dict(files)
+        if not self.expected:
+            raise ValueError("specify expected IDs or files")
 
     def replies(self, *, statuses=None, citations=None, key=None, status="status", answer="answer",
                 evidence="evidence", sep=""):
@@ -292,7 +343,11 @@ class Library:
         dst = under(self.out, name)
         if dst.relative_to(self.out).parts[0].casefold() in ("kb", "recovered", "result.json"):
             raise ValueError("reserved output path")
-        if any(item["file"] == name for item in self.exports):
+        if self.tables is None:
+            raise ValueError("call build before export")
+        if (any(under(self.out, item["file"]) == dst for item in self.exports) or
+                any(item.get("destination") and under(self.out, item["destination"]) == dst
+                    for item in self.tables["recovery"])):
             raise ValueError("duplicate output path")
         mapped = self.rows(table, **columns)
         data = serialize(mapped, dst.suffix.lower())
@@ -306,8 +361,14 @@ class Library:
         result = {"case_id": self.case["case_id"], **fields}
         raw = pretty(result).encode("utf8")
         plan = dict(files=self.exports, fields=list(bindings(result)), result_sha256=sha(raw))
+        if self.expected:
+            plan["expected"] = self.expected
+        from workorder import inspect_order
+        issues = inspect_order(self.case, result, self.tables, plan)
+        if issues:
+            raise ValueError("delivery: " + compact(issues[:5]))
         for spec in plan["fields"]:
-            if spec["table"] in ("replies", "lookups"):
+            if spec["table"] in ("replies", "lookups", "lookup_map") or self.expected:
                 actual = result
                 for k in spec["path"]:
                     actual = actual[k]
@@ -315,11 +376,6 @@ class Library:
                             else select(self.root, self.tables, spec["table"], spec["columns"]))
                 if compact(actual) != compact(expected):
                     raise ValueError(spec["table"] + " changed after evidence mapping")
-        atomic(self.out / "result.json", raw)
-        atomic(self.kb / "delivery.json", pretty(plan))
-        receipt = load(self.kb / "receipt.json")
-        receipt["delivery_sha256"] = sha(pretty(plan).encode("utf8"))
-        atomic(self.kb / "receipt.json", pretty(receipt))
-        if main(self.args + ["--check"]):
+        if main(self.args + ["--check"], pending=(raw, pretty(plan).encode("utf8"))):
             raise ValueError("replay failed, inspect kb/check.json")
         return result

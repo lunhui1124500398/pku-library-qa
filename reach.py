@@ -13,7 +13,7 @@ def _references(answer, eligible, identity, docs):
             ids = source.get("overlapping_pids") or [source.get("pid")]
             # Line citations can cross multiple paragraphs. A short subquote may instead
             # occur in just one of several chunks split from the same long line.
-            if len(ids) > 1 and source.get("quote"):
+            if "passage_spans" not in source and len(ids) > 1 and source.get("quote"):
                 exact = [i for i in ids if i in eligible and source["quote"] in eligible[i]["text"]]
                 if len(exact) == 1:
                     ids = exact
