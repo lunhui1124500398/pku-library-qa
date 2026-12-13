@@ -16,7 +16,8 @@ def brief(inv, relations, report, searches, reach):
     lines = ["# 问答与交接记录", "", f'工单 {cell(inv["case_id"])} · {len(inv["indexed"])} 个可检索文件 · '
              f'{len(searches)} 个检索请求 · {len(report["errors"])} 个答案错误',
              "", "按原件核查科学含义与版本。表中引文仅作证据。任务结论见 result.json，"
-             "复验见 kb/check.json，实际恢复及目标摘要见 kb/recovery.json。"]
+             "复验见 kb/check.json。"+("本工具的恢复操作与目标摘要见 kb/recovery.json。" if inv.get("restore_plan")
+             else "未向建库工具指定复制任务。外部脚本的恢复操作应查 result.json 及对应操作记录。")]
     for issue in report["errors"] + relations["issues"]:
         lines.append("- 待处理 " + cell(issue))
     labels = {"support":"支持", "against":"反证", "background":"背景", "policy":"权限依据"}
