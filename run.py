@@ -188,7 +188,7 @@ def compile_case(root, directory, case, rules, answers):
     make_index(index, rows, parts)
     db = db_open(index)
     try:
-        queries = [search(db, q, rows, parts) for q in qs]
+        queries = [search(db, q, rows, parts, root) for q in qs]
     finally:
         db.close()
     preview_lines(root, queries, rows)

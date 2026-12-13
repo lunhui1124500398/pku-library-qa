@@ -289,6 +289,8 @@ def review_markdown(rows, searches, relations, reports):
         q = s["question"]
         out += ["", f'## {q["id"]} · {fmt(q["text"])}',
                 f'范围 {len(s["scope"])} 份，{s["passages_examined"]} 段，去重后 {s["distinct_hits"]} 次命中，展示 {len(s["hits"])} 条。']
+        if "exact_lookup" in s:
+            out.append("按指定字段严格匹配（与相关段落分开） " + fmt(s["exact_lookup"]))
         if s["alias_or_title_matches"]:
             out.append("别名或题名导航 " + fmt(s["alias_or_title_matches"]))
         if s["truncated"]:

@@ -42,7 +42,8 @@ def data_sets(inv, relations, evidence, queries, recovered):
     hits = [dict(h, qid=q["question"]["id"], rank=i)
             for q in queries for i, h in enumerate(q["hits"], 1)]
     return dict(docs=list(unique_docs(inv["files"])), files=inv["files"], register=inv["register"],
-                queries=queries, hits=hits, answers=answers, claims=claims, sources=refs, recovery=recovered,
+                queries=queries, hits=hits, lookups=[q["exact_lookup"] for q in queries if "exact_lookup" in q],
+                answers=answers, claims=claims, sources=refs, recovery=recovered,
                 duplicates=relations["duplicates"], families=relations["families"], issues=relations["issues"])
 
 
@@ -115,13 +116,17 @@ def project(row, key):
 
 def select(root, datasets, table, columns):
     records = datasets[table]
+    if table == "lookups":
+        for r in records:
+            if r["problem"]:
+                raise ValueError(f'{r["id"]}: {r["problem"]}, inspect records in kb/hits.json')
     def value(r, key):
         if key in ("@text", "@text_lf", "@text_bom"):
             if table != "docs":
                 raise ValueError("full text is restricted to verified docs")
             return full_text(root, r, key)
         return project(r, key)
-    mapped = Mapped([{k: value(r, v) for k, v in columns.items()} if columns else r for r in records])
+    mapped = Mapped(deepcopy([{k: value(r, v) for k, v in columns.items()} if columns else r for r in records]))
     mapped.spec = dict(table=table, columns=columns)
     return mapped
 
@@ -240,6 +245,14 @@ class Library:
                 q["registered_only"] = True
             self.rules.setdefault("questions", []).append(q)
 
+    def alias(self, qid, term, sequence="path", **scope):
+        """Exact alias lookup by original registry spelling, with optional administrative ordering."""
+        self.ask([dict(id=qid, text=term, exact_alias=term, sequence=sequence, **scope)], lookup=True)
+
+    def literal(self, qid, term, sequence="path", **scope):
+        """Substring lookup on the complete decoded text of registered plain and delimited files."""
+        self.ask([dict(id=qid, text=term, exact_body=term, sequence=sequence, **scope)], lookup=True)
+
     def claim(self, qid, text, *refs, **details):
         def expand(ref):
             if isinstance(ref, tuple) and len(ref) in (2, 3) and isinstance(ref[1], int):
@@ -294,12 +307,14 @@ class Library:
         raw = pretty(result).encode("utf8")
         plan = dict(files=self.exports, fields=list(bindings(result)), result_sha256=sha(raw))
         for spec in plan["fields"]:
-            if spec["table"] == "replies":
+            if spec["table"] in ("replies", "lookups"):
                 actual = result
                 for k in spec["path"]:
                     actual = actual[k]
-                if compact(actual) != compact(reply_view(self.tables, **spec["columns"])):
-                    raise ValueError("replies changed after evidence mapping")
+                expected = (reply_view(self.tables, **spec["columns"]) if spec["table"] == "replies"
+                            else select(self.root, self.tables, spec["table"], spec["columns"]))
+                if compact(actual) != compact(expected):
+                    raise ValueError(spec["table"] + " changed after evidence mapping")
         atomic(self.out / "result.json", raw)
         atomic(self.kb / "delivery.json", pretty(plan))
         receipt = load(self.kb / "receipt.json")

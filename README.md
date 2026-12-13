@@ -1,6 +1,6 @@
 # 可复建的科研资料库与逐论断问答
 
-版本 1.3。用途是接手一个混有旧版、备份、权限例外和残缺登记的资料目录，查清哪些文件可引用、如何定位原话、哪些问题需要补材料。适合小至中型、可逐项复核的项目档案。Agent 负责科学判断与合同转换。代码只在本地读文件、建库、复制获准副本、核实证据。
+版本 1.4。用途是接手一个混有旧版、备份、权限例外和残缺登记的资料目录，查清哪些文件可引用、如何定位原话、哪些问题需要补材料。适合小至中型、可逐项复核的项目档案。Agent 负责科学判断与合同转换。代码只在本地读文件、建库、复制获准副本、核实证据。
 
 ## 快速试用
 
@@ -66,6 +66,26 @@ p.finish 输出合同字段并独立复验。kb/delivery.json 记录投影字段
     {"text":"在可读资料中未找到校准温度。","status":"missing","gap":"需补校准记录。"}
 
 正式运行时先读 SKILL.md。第一次建库会保存带 _kb_pending 标记的部分结果。每次建库都传相同的完整计划，遗漏 --rules 会按空计划重建。第一次适配后脚本保留已有的最终 result.json，后续重建必须同步更新。--check 独立读取输出中保存的计划和草稿从原件复建，也可明确传入 --rules 和 --answers 对照本轮工作文件。
+
+## 登记名称与正文提及
+
+查找“别名所指的文档”和“正文提到了该名称的文档”可能得到两组文件。前者使用登记原值，后者看正文并逐条核对。具体演练可运行 `python check_alias.py`。
+
+    p.register("register.csv", id="number", path="name", sha256="hash",
+               family="series", version="edition",
+               aliases=lambda r: r["keys"].split("|") if r["keys"] else [],
+               supersedes=lambda r: [r["previous"]] if r["previous"] else [])
+    p.alias("query1", "所查别名", sequence="newest")
+    p.literal("query2", "所查别名")
+    p.build()
+    searches = p.rows("lookups", id="id", mode="mode", doc_ids="doc_ids")
+    p.finish(status="partial", searches=searches)
+
+别名逐字精确匹配，区分大小写。不改空白或标点。范围为已登记、已定位且可索引的实物。可加 paths、exclude、where 限定目录或元数据。文档导出可用 registered_aliases 取原始别名列表，aliases 还含导航用路径。同一实物多次登记时前者为 null，请核对 registrations。缺件及无法读取的条目请另看 inventory.json。不将空列表外推为全库缺失。
+
+顺序默认为登记路径。newest 和 oldest 依靠同一组中明确的前驱登记路径，前驱指向同系列上一版。先核实 family 和行政依据。多件无法组成单一直链或 ID 重复时，保留候选和问题，阻止导出推断的次序。单件仅返回自身。
+
+literal 对明文、CSV 和 TSV 的全文核对摘要、解码并查找逐字子串。这里的全文含表头、字段分隔符、换行，区分大小写。每条请求均重读范围内原件，适合小库。PDF 或 Office 提取的片段不能用作完整明文，此时需缩小范围或另列未完成项。用 ask 做相关性检索时，候选段可只包含部分词。lookups 仅包含 alias 和 literal 两类请求，mode 分别为 alias 和 body。把映射原样交给 finish 可在写结果前复核，再从源件重建。转成普通数组或自行组合时要自行检查结果。
 
 ## 输入与控制
 

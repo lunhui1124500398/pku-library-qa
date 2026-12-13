@@ -3,7 +3,7 @@ import math
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from catalog import compact, fold, sha, matches
+from catalog import compact, fold, sha, matches, full_text
 from paper_identity import canonical
 
 HAN = r"[\u3400-\u9fff]+"
@@ -223,7 +223,64 @@ def management_context(docs, eligible, top, shown):
     return found[:6]
 
 
-def search(db, q, rows, parts):
+def exact_lookup(q, rows, root):
+    """Resolve exact aliases or literal text on accessible registered documents only."""
+    mode = "alias" if "exact_alias" in q else "body"
+    term = q["exact_" + mode]
+    if "exact_body" in q and "exact_alias" in q:
+        raise ValueError("use one exact lookup mode per query")
+    if not isinstance(term, str) or not term.strip() or q.get("purpose") != "lookup":
+        raise ValueError("exact lookup needs nonempty text and purpose=lookup")
+    order = q.get("sequence", "path")
+    if order not in ("path", "newest", "oldest"):
+        raise ValueError("sequence must be path, newest or oldest")
+    matched, skipped, searched = [], [], []
+    for r in rows:
+        if (r.get("role") != "document" or not r.get("passages") or r.get("unresolved_registration")
+                or not in_scope(r, q)):
+            continue
+        if not r.get("registrations"):
+            continue
+        if mode == "body":
+            if r.get("parser") not in ("plain", "delimited"):
+                skipped.append(r["path"])
+                continue
+            text = full_text(root, r)
+        searched.append(r["path"])
+        for entry in r["registrations"]:
+            if term not in (entry["aliases"] if mode == "alias" else text):
+                continue
+            matched.append(dict(registered_path=entry["path"], path=r["path"], doc_id=r["doc_id"],
+                                version=r["version"], predecessors=entry["supersedes"], family=entry["family"],
+                                sha256=r["sha256"], state=r["state"]))
+    matched.sort(key=lambda r: r["registered_path"])
+    source = {m["registered_path"]: m for m in matched}
+    problem = "unsupported_literal_text" if skipped else None
+    if len({m["doc_id"] for m in matched}) != len(matched):
+        problem = "nonunique_document_id"
+    if not problem and len(matched)>1 and order != "path":
+        # Only a single explicit chain orders documents. No guessing from dates or names.
+        old = {p for m in matched for p in m["predecessors"]}
+        heads = set(source) - old
+        seq = []
+        while len(heads) == 1:
+            head = heads.pop()
+            if head not in source:
+                break
+            node = source.pop(head)
+            seq.append(node)
+            heads = set(node["predecessors"])
+        if (source or heads or not seq or seq[-1]["predecessors"]
+                or len({m["family"] for m in matched if m["family"] is not None}) > 1):
+            problem = "nonlinear_or_incomplete_chain"
+        else:
+            matched = seq if order == "newest" else seq[::-1]
+    return dict(id=q["id"], mode=mode, term=term, order=order, problem=problem, records=matched,
+                searched=sorted(searched), skipped=sorted(skipped),
+                doc_ids=None if problem else [m["doc_id"] for m in matched])
+
+
+def search(db, q, rows, parts, root=None):
     docs = {r["path"]: r for r in rows if r.get("passages") and in_scope(r, q)}
     if q.get("registered_only"):
         canonical = {path for path, in db.execute("SELECT path FROM documents")}
@@ -296,7 +353,8 @@ def search(db, q, rows, parts):
             table_rows[key] += 1
             if len(nearby) >= 12:
                 break
-    return {"question": q, "scope": sorted(docs), "passages_examined": eligible, "index_terms": vocabulary,
+    extra = {"exact_lookup": exact_lookup(q, rows, root)} if ("exact_alias" in q or "exact_body" in q) else {}
+    return {**extra, "question": q, "scope": sorted(docs), "passages_examined": eligible, "index_terms": vocabulary,
             "table_context": nearby,
             "management_context": management_context(docs, all_ids, ranked[:k], shown),
             "alias_or_title_matches": navigation, "hits_before_dedup": len(ranking), "distinct_hits": len(ranked),
@@ -309,9 +367,15 @@ def match_register(rows, rules):
     config = rules.get("files", {})
     ledger, actions, unresolved = [], [], []
     registered, available = defaultdict(list), defaultdict(list)
+    def remember(row, path, f):
+        row.setdefault("registrations", []).append(dict(path=path, aliases=f.get("aliases", []), family=f.get("family"),
+                                                        supersedes=f.get("supersedes", [])))
+        row["registered_aliases"] = list(f.get("aliases", [])) if len(row["registrations"]) == 1 else None
     for path, f in config.items():
         if f.get("sha256"):
             registered[f["sha256"].lower()].append(path)
+        elif f.get("registry_entry") and by_path.get(path, {}).get("status") == "ok":
+            remember(by_path[path], path, f)
     for r in rows:
         if r.get("read") and r["status"] in ("ok", "unsupported", "no_text") and r.get("role") == "document":
             available[r["sha256"]].append(r)
@@ -375,6 +439,7 @@ def match_register(rows, rules):
                 row["aliases"] = list(dict.fromkeys(row["aliases"] + f.get("aliases", []) + [p]))
                 row.setdefault("registry_paths", []).append(p)
                 if row is selected:
+                    remember(row, p, f)
                     row.setdefault("resolved_paths", []).append(p)
                     row["supersedes"] = list(dict.fromkeys(row["supersedes"] + f.get("supersedes", [])))
                     if not any(c.get("canonical") for c in valid) or preferred:

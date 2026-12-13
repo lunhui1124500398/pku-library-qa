@@ -23,10 +23,22 @@ def brief(inv, relations, report, searches, reach):
     for answer, search in zip(report["answers"], searches):
         lines.extend(["", f'## {cell(answer["id"])} · {cell(answer["question"])}', "",
                       f'检索范围 {len(search["scope"])} 件，检查 {search["passages_examined"]} 段。'
-                      f'展示 {len(search["hits"])}/{search["distinct_hits"]} 条命中。'
+                      f'正文相关段落 {search["distinct_hits"]} 条，展示 {len(search["hits"])} 条。'
                       + ("另有未展示命中。" if search["truncated"] else "")])
+        if "exact_lookup" in search:
+            entry = search["exact_lookup"]
+            label = "登记别名精确匹配" if entry["mode"]=="alias" else "正文逐字查找"
+            lines.append(label + f'（核查 {len(entry["searched"])} 件可索引的登记实物） ' + cell(entry["term"]))
+            if entry["problem"]:
+                lines.append("需复核，以下仅为候选。"+cell(entry["problem"])+" "+cell(entry["skipped"]))
+            elif not entry["records"]:
+                lines.append("未匹配，另查缺件、权限或不可解析记录。")
+            for m in entry["records"]:
+                lines.append("- " + " · ".join(cell(m[k]) for k in ("doc_id", "version", "registered_path", "path")))
+        elif search["alias_or_title_matches"]:
+            lines.append("别名或题名候选，需与登记逐条核实 " + cell(sorted(search["alias_or_title_matches"])))
         if answer.get("lookup_only"):
-            lines.append("仅检索，原文位置见 kb/hits.json。")
+            lines.append("正文出现同名不代表登记命中。原文位置见 kb/hits.json。")
         if not answer["claims"] and not answer.get("lookup_only"):
             lines.append("暂无通过回链检查的答复。")
         for i, claim in enumerate(answer["claims"],1):
